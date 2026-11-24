@@ -1,0 +1,361 @@
+# Clip classifier: Transformer or bidirectional GRU
+
+This standalone experiment trains **clip-level multilabel classification only**.
+It does not train the original detector, use unlabeled audio, reconstruct features,
+sample Gaussian latents, or apply a KL penalty. The original VAE modules and their
+weights remain independent.
+
+## Encoder options
+
+`--encoder transformer` is the default and uses the Transformer architecture
+below. `--encoder bigru` instead uses an input linear projection followed by
+`--layers` stacked bidirectional GRUs, then the same final normalization,
+class-specific query pooling, and independent binary classifiers.
+
+For BiGRU, `--dimension` is the concatenated output width and must be even:
+the default dimension 128 means 64 GRU units in each direction. `--layers 2`
+means two stacked bidirectional layers. Recurrent processing uses the valid-frame
+mask; padded outputs are zeroed. There is no positional encoding, Transformer
+self-attention, or feedforward block in the BiGRU encoder. `--heads` and
+`--feedforward` apply only to the Transformer. `--dropout` configures the GRUs'
+input dropout; recurrent dropout is zero. This is a plain stacked BiGRU option,
+not a recreation of the original VAE residual encoder.
+
+Both encoder types support `--queries-per-class`, the same BCE objective, and
+the same batch-sampling/threshold options. The selected encoder is saved in the
+run configuration and model; prediction restores it without another encoder flag.
+
+For example, append `--encoder bigru --layers 2 --dimension 128` to the training
+command below and use a new output directory for the comparison.
+
+## Transformer architecture
+
+Input is a variable-length sequence of 128 log-mel features per frame:
+
+1. Linear projection to 128 dimensions and sinusoidal positional encoding.
+2. Two non-causal, pre-normalized Transformer blocks, each with four attention
+   heads, a 512-unit GELU feedforward layer, residual connections, and dropout 0.1.
+3. Final layer normalization.
+4. `--queries-per-class K` learned 128-dimensional attention queries per event
+   class (default K=1). Each query independently scores valid time steps; its
+   temporal softmax supplies a weighted feature average. The K summaries are
+   concatenated by default, giving a K*128-dimensional vector per class.
+   The optional score-summing mode and orthogonality penalty are described below.
+5. One learned linear classifier per class maps that concatenated vector to a
+   single logit, producing ten logits altogether. Training uses
+   binary cross-entropy from logits; inference applies sigmoid independently.
+
+Padding is excluded from Transformer keys and class attention pooling. Positional
+encoding and Transformer outputs at padded positions are zeroed. Attention
+weights can be exported as evidence weights, **not onset/offset predictions**.
+
+## Optional separate speech head
+
+By default, `--speech-head attention` uses class-specific attention for all ten
+classes. Add `--speech-head mlp` to share the same encoder and final normalization
+but route Speech through a different head:
+
+```text
+Shared encoder frame features
+  |-- nine event classes: class-query attention pooling -> binary logits
+  `-- Speech: masked temporal mean + masked temporal max
+              -> concatenate -> Dense(128, ReLU) -> dropout -> one binary logit
+```
+
+`--speech-hidden-units` sets the speech MLP width (default 128); its dropout uses
+`--dropout`. The speech head itself has no attention or learned query. The shared
+Transformer encoder, if selected, still uses its own self-attention. Either
+encoder type is supported. Both branches backpropagate into the shared encoder.
+The objective still sums ten binary BCE terms per clip (optionally frequency-weighted), then averages
+over clips. Output order stays Speech first, then the original nine event labels.
+
+Query count/aggregation/normalization and query orthogonality/attention smoothness
+penalties apply only to the nine attention-based heads in this mode. Saved
+attention exports consequently contain nine classes and list those nine labels;
+probability and prediction JSON still contain all ten classes. The model retains
+the head choice for inference and resume. Existing models remain compatible.
+
+## Query aggregation and orthogonality
+
+The default `--query-aggregation concat` pools separately for each query and
+concatenates the K context vectors. Alternatively, use:
+
+```bash
+--queries-per-class 3 --query-aggregation sum --orthogonality-weight 0.01
+```
+
+In `sum` mode, each class computes `s[t,c] = sum_k dot(h[t], q[c,k]) / sqrt(D)`.
+Only after that sum is one masked softmax applied over time. Its weighted sum
+of encoder frames gives **one D-dimensional context vector per class**, feeding
+one binary classifier. Query scores are summed, not averaged, and individual
+attention distributions or context vectors are not summed. Equivalently, the
+effective attention query is the sum of that class's queries.
+
+`--orthogonality-weight` defaults to zero (disabled) and works with either mode.
+For K>1, each query is L2-normalized for the penalty only. For each class, let
+G be the K-by-K Gram matrix of its normalized query directions. The raw penalty
+is `R = sum_c ||G[c] - I||_F^2 / (K*(K-1))`. It sums over classes and averages
+over ordered query pairs. For nonzero queries the diagonal is already one;
+the diagonal terms also keep zero query vectors from yielding zero penalty.
+Normalizing directions prevents reducing the penalty simply by shrinking the
+query magnitudes. Scores use the original, unnormalized queries by default.
+Add `--normalize-queries` to L2-normalize **each query before its dot products**
+in either aggregation mode. In sum mode, normalized individual queries are summed;
+their sum is not normalized again. Encoder frame features are not additionally
+normalized by this option, and the `1/sqrt(D)` score scaling remains in place.
+Normalization is differentiable; raw query parameters still learn via backpropagation.
+The setting is saved/restored with the model and needs no inference flag.
+
+The training objective is `BCE + orthogonality_weight * R`. This is a soft
+penalty, not a hard orthogonality constraint. There is no cross-class penalty.
+For K=1 it is zero; with a positive weight, K cannot exceed D. Pure BCE,
+weighted penalty, and their combined objective are logged separately. Best-model
+selection and patience still monitor pure validation BCE. Both settings are
+saved with the model and restored on resume/inference.
+
+## Optional temporal attention smoothness
+
+Add `--attention-smoothness-weight 1.0` to enable a squared-difference penalty
+on consecutive attention weights; the default is zero (disabled). This example
+coefficient is not a tuned recommendation. It penalizes isolated jumps while
+allowing multiple separated regions to contribute; it does not impose a single
+contiguous interval. Excessive weighting can favor uniform attention.
+
+For each clip, the raw penalty sums `(a[t+1,c,k] - a[t,c,k])**2` over adjacent
+valid frame pairs and classes, then averages over queries. It is averaged over
+clips in the batch. In sum-score mode there is one final attention distribution
+per class, so there is no query axis to average. In concatenation mode each
+query's distribution is smoothed separately. Padding, including the transition
+from a valid frame to padding, is excluded. A one-frame clip has zero penalty.
+All classes are included, whether present or absent in the clip labels.
+
+The objective is `BCE + weighted orthogonality + weighted attention smoothness`.
+Both penalties are printed in scientific notation and saved separately for
+training and validation. Unlike orthogonality, the smoothness term depends on
+each clip; validation averages it over all clips with correct batch-size weights.
+BCE remains separate, and checkpoint selection/patience still monitor validation
+BCE alone. The option is saved and restored with model checkpoints.
+
+## Environment
+
+Use Python 3.11 and an isolated environment. These requirements do not install the
+original VAE's TensorFlow Probability or gammatone dependencies.
+
+```bash
+python3.11 -m venv .venv-clip
+.venv-clip/bin/python -m pip install -r requirements-clip.txt
+.venv-clip/bin/python -m unittest discover -s tests -v
+```
+
+## Train
+
+From the repository root, using the downloaded weak subset in the surrounding
+workspace:
+
+```bash
+.venv-clip/bin/python train_clip_classifier.py \
+  --audio-dir ../data/desed_2022/audio/train/weak \
+  --metadata ../data/desed_2022/metadata/train/weak.tsv \
+  --threshold 0.5 \
+  --queries-per-class 3 \
+  --output-dir outputs/clip-transformer-001
+```
+
+By default, a seeded random split reserves 20% of available weak clips for
+validation. The split is recorded, and missing audio is explicitly listed and
+excluded. It is not stratified; class support is printed for both partitions.
+Partial WAV files are never selected. To use the DESED real validation set
+instead, add both:
+
+```bash
+  --validation-audio-dir ../data/desed_2022/audio/validation \
+  --validation-metadata ../data/desed_2022/metadata/validation/validation.tsv
+```
+
+Strong validation annotations are reduced to the union of events in each clip;
+evaluation remains clip-level. Training/validation filename overlap is rejected.
+Validation scores on incomplete recovered data are not directly comparable to
+the paper's published full-dataset SED scores.
+
+## Optional labeled training datasets
+
+Weak-only training remains the default. Enable either source independently, or
+both together, by appending:
+
+```bash
+--include-strong-real
+# and/or
+--include-synthetic
+```
+
+Real strong audio defaults to `../data/desed_2022/audio/train/strong_label_real`
+and its annotations to `../data/desed_2022/downloads/audioset_strong.tsv`.
+Override with `--strong-real-audio-dir` and `--strong-real-metadata`.
+Synthetic defaults to the official extracted archive paths under
+`../data/desed_2022/dcase_synth/`: audio in
+`audio/train/synthetic21_train/soundscapes` and metadata in
+`metadata/train/synthetic21_train/soundscapes.tsv`. Override with
+`--synthetic-audio-dir` and `--synthetic-metadata`.
+
+The synthetic archive must already be extracted; training does not extract or
+download anything. Missing requested paths, or a source contributing no new
+usable clips, cause an explicit error.
+
+Strong timestamps are used only to identify classes present anywhere in a clip;
+multiple occurrences of a class produce one positive binary target. This adds
+clip supervision, not frame-level detection. No unlabeled audio is used.
+
+The weak train/validation split is made **before** extra training sources are
+added, so enabling a source leaves that split unchanged. Extra clips sharing a
+YouTube video with a validation clip are excluded, including different timestamp
+segments. Duplicate training basenames or paths are excluded; existing weak
+training labels take precedence, then real strong, then synthetic. Source names,
+missing files, and exclusion lists are recorded in `split_manifest.json`; source
+counts are printed and saved in `config.json`.
+
+Available training clips are pooled. With shuffled batching each included clip
+is visited once per epoch, so larger sources contribute proportionally more
+updates. No equal-source quotas or source-frequency loss weights are applied.
+Optional class-balanced batching acts on the combined pool. Normalization is
+fitted on the complete training pool only. Validation is never expanded with
+these training sources. Use a new output directory for each dataset combination;
+resume retains the saved mixture and does not add newly downloaded clips.
+
+Training defaults to `--batch-sampling shuffle --batch-size 20`: each training
+clip is visited once per epoch in shuffled order, with no class balancing.
+Exact balancing is optional: pass `--batch-sampling balanced`. In that mode, every batch
+has exactly equal, nonzero positive counts for all ten classes, counting every
+label of each multilabel clip. This is not merely equal sampling quotas per
+class. An integer program chooses label-combination counts and fails explicitly
+if exact balance is infeasible for the requested batch size or a class is absent.
+The common positive count can differ between batches; it is not batch-size/10
+because clips can have multiple labels.
+
+There are no repeated clips within a batch, but clips may recur across batches
+to oversample rare classes. Each epoch draws ceil(training-clips/batch-size) full
+batches; it does not guarantee visiting every clip. Less-used clips and label
+combinations are preferred, with seeded random tie breaking. Per-class positive
+draw counts and the total clips drawn are reported and saved every epoch. Epoch
+training BCE is normalized by the actual number drawn, including repetitions.
+Validation is not balanced or oversampled in either mode.
+
+## Optional frequency-weighted BCE
+
+Add `--class-weighting balanced` to weight each sample/class BCE term using
+frequencies in the **combined training pool only**, after splitting, overlap
+removal, and deduplication. The default `--class-weighting none` preserves the
+unweighted objective. For a class with N training clips, P positives, and M
+negatives, weights are `w_positive=N/(2P)` and `w_negative=N/(2M)`. A positive
+label uses the first weight; an absent label uses the second. This balances the
+total positive and negative weight per class, while keeping the mean sample
+weight per class at one on the original training pool.
+
+Multilabel clips receive a separate weight for each class's binary error, not
+one ambiguous clip-wide scalar. Class losses are summed, then averaged over
+clips as before; there is no division by class count or sum of weights. Weights
+are fixed for the run, not recomputed per batch or from validation labels. If
+one outcome never occurs, the observed outcome keeps unit weight and the absent
+outcome gets zero rather than an infinite weight; the existing class-support
+warning identifies such cases. The mode is independent of batch sampling.
+
+Counts and weights are printed and saved in `config.json`; the serializable
+loss in model checkpoints retains the weights for resume. Training optimizes
+**frequency-weighted BCE + orthogonality + attention smoothness** when enabled.
+Raw BCE remains in `train_bce`/`validation_bce`, while weighted values are saved
+as `train_weighted_bce`/`validation_weighted_bce`, globally and per class. The
+per-class table adds WTrain/WVal columns. Weighted validation BCE uses the same
+training-derived weights; validation never determines them. Best checkpoint
+selection and patience continue to monitor raw validation BCE for comparability.
+Inference still outputs independent sigmoid scores; frequency weighting changes
+the training objective, so those scores need not be calibrated to natural class
+prevalences.
+
+Features use mono 16 kHz audio, DC removal, FFT length 2048, hop 384 samples, and
+128 power-mel bands converted with `power_to_db`. Unlike the legacy pipeline,
+this experiment does not apply LUFS normalization and does not use
+`amplitude_to_db` on a power spectrum. This is an explicit new preprocessing
+configuration, not a reproduction of the old detector. Per-band normalization
+statistics are fitted on **training frames only**. Feature caches incorporate
+the source path, size, modification time, and extraction configuration.
+
+The loss sums the independent BCE terms over classes for each clip, then takes
+the mean over clips in the batch. Epoch losses weight each batch by its clip
+count. This reduction is recorded in `config.json`; BCE values are ten times
+those from the earlier class-averaged implementation for the same logits.
+Every epoch prints a per-class table with training BCE, validation BCE,
+validation precision/recall/F1, actual/predicted positive counts, and TP/FP/FN.
+These and TN are saved under `classes` in the history and best-model metrics.
+Each class BCE is averaged over clips only; summing class BCEs gives the total
+reported BCE. Precision/recall/F1 with zero denominators are reported as zero.
+The best model is chosen by validation BCE.
+Each epoch also prints and records the best epoch so far, its validation BCE,
+and its macro F1, marking new best checkpoints explicitly. This comparison is
+within the current run, including its resumed history, not across run directories.
+Reports also include clip-level
+macro and micro F1 at `--threshold` (default 0.5) and per-class support/F1. The
+validation threshold is saved in the run configuration and metric reports;
+BCE and checkpoint selection are unaffected. They are not
+event-based or segment-based SED metrics. Output directories must be new or
+empty for new runs; existing runs require the explicit `--resume` option.
+`best.keras` selects the best validation model for inference. `last.keras`
+contains the full state required to resume the latest completed epoch.
+
+## Resume and early stopping
+
+New runs write an initial `last.keras` after setup and atomically replace it
+after each completed epoch. It includes model parameters, Adam state and update
+count, Keras random-generator states, completed epoch, best BCE, early-stopping
+counter, history, and best-model reporting artifacts. Existing split manifests
+and normalization are reused; newly downloaded audio is not added on resume.
+If interrupted during an epoch, resume repeats that epoch from its beginning.
+
+```bash
+.venv-clip/bin/python train_clip_classifier.py \
+  --resume outputs/clip-transformer-001 \
+  --epochs 100 \
+  --patience 10
+```
+
+`--epochs 100` means a total target of 100 epochs, not 100 additional epochs.
+All other training settings come from the saved configuration. Only the epoch
+target and patience may be changed when resuming, and changes are recorded in
+`resume_events.jsonl`. Neither configuration nor data partitions are regenerated.
+The checkpoint is authoritative: history and best-model artifacts are restored
+to its saved state if the previous process stopped partway through saving files.
+
+`--patience N` stops after N consecutive completed epochs without a strictly
+lower validation BCE. Any improvement resets the counter. Early stopping is
+disabled when patience is omitted on a new run. On resume, the saved patience
+and counter are restored; an explicitly supplied patience replaces the limit.
+An already exhausted limit stops immediately unless increased. `last.keras`
+keeps the latest state, while `best.keras` remains the best validation model.
+
+Runs created before full checkpointing was added cannot be resumed exactly:
+their old `best.keras` files lack the full optimizer/epoch/random state. The
+script reports this explicitly instead of pretending to perform exact resume.
+
+Each run stores configuration, exact split/missing-file manifests, training-only
+normalization, per-epoch metrics, best model/metrics, and validation predictions.
+`outputs/`, virtual environments, and caches are excluded from Git.
+
+## Predict
+
+```bash
+.venv-clip/bin/python predict_clip_classifier.py \
+  --run-dir outputs/clip-transformer-001 \
+  --audio ../data/desed_2022/audio/train/weak/FILE.wav \
+  --threshold 0.5 \
+  --attention-output outputs/clip-transformer-001/example-attention.npz
+```
+
+This prints JSON containing the threshold, ten event probabilities, and ten
+independent boolean predictions (`probability >= threshold`). The threshold is
+configurable between 0 and 1, defaults to 0.5, and does not change the probabilities
+or the training-time validation metrics. It optionally saves a frames-by-classes
+attention array with label order, query count, aggregation mode, and frame spacing.
+In `concat` mode with K>1 its shape is frames x classes x queries. In `sum` mode
+it is frames x classes, regardless of K. For K=1 the original frames x classes format
+and original weight shapes are preserved, including for older saved models.
+Inference obtains K from the saved model; it is not an inference parameter.
+
+The graph in `diagrams/` depicts the default K=1 case.

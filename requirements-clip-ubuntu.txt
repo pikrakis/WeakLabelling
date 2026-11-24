@@ -1,0 +1,3 @@
+# Linux GPU environment, installed separately from the existing Whisper project.
+-r requirements-clip.txt
+tensorflow[and-cuda]==2.17.1; platform_system == 'Linux'

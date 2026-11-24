@@ -1,0 +1,41 @@
+Destination: /data3/pikrakis/projects/WeakLabelling
+
+This package contains the current Git repository including uncommitted changes,
+papers, archived experiments, helper scripts, and a small labeled-audio pilot.
+It excludes Mac virtual environments, experiment outputs, caches, full audio
+archives, and unlabeled data. Nothing has been committed to Git for this transfer.
+
+After extraction, verify the package:
+  cd /data3/pikrakis/projects/WeakLabelling
+  sha256sum -c SHA256SUMS
+
+Create a NEW environment; do not reuse or modify the Whisper environment:
+  cd SED_with_MultiTaskVAE
+  python3 -m venv .venv-clip
+  .venv-clip/bin/python -m pip install --upgrade pip
+  .venv-clip/bin/python -m pip install -r requirements-clip-ubuntu.txt
+
+The GPU requirements pin TensorFlow 2.17.1 and use its Linux and-cuda extra:
+https://www.tensorflow.org/install/pip
+GPU execution must be verified on sounds after installation. Select one GPU
+explicitly if other projects are running; GPU 0 is the RTX 4080 on this host.
+  CUDA_VISIBLE_DEVICES=0 .venv-clip/bin/python -c 'import tensorflow as tf; print(tf.config.list_physical_devices("GPU"))'
+
+Tests (generated audio only, no benchmark training):
+  TF_NUM_INTRAOP_THREADS=1 TF_NUM_INTEROP_THREADS=1 .venv-clip/bin/python -m unittest discover -s tests -v
+
+Small pilot with all three labeled training sources and FIXED validation:
+  CUDA_VISIBLE_DEVICES=0 .venv-clip/bin/python train_clip_classifier.py --audio-dir ../data/desed_2022/audio/train/weak --metadata ../data/desed_2022/metadata/train/weak.tsv --validation-audio-dir ../data/desed_2022/audio/validation --validation-metadata ../data/desed_2022/metadata/validation/validation.tsv --include-strong-real --include-synthetic --encoder bigru --queries-per-class 3 --query-aggregation sum --normalize-queries --orthogonality-weight 1.0 --attention-smoothness-weight 5.0 --speech-head mlp --class-weighting balanced --epochs 5 --output-dir outputs/sounds-pilot-001
+
+Both additional-source flags are optional. Remove one or both for comparisons.
+The example preserves options discussed in the chat; coefficients are not tuned
+recommendations. Use a new output directory for each experiment. Source code
+and data use the same relative layout as on the Mac.
+
+The subset includes all ten classes with a minimum coverage per source, and
+multilabel examples where available. Validation videos are excluded from all
+training subsets; weak/real-strong duplicates are excluded. Read
+TRANSFER_MANIFEST.json for selected filenames and exact class counts.
+Filtered metadata describes ONLY the transferred clips. This is a pilot for
+checking portability and training behavior, not a substitute for full-data
+evaluation. Existing Mac runs/checkpoints are intentionally not included.

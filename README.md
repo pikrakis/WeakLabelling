@@ -1,4 +1,8 @@
 # MTL-VAE Sound Event Detector and Synthesizer
+
+For the separate Transformer clip-classification experiment, see
+[CLIP_CLASSIFIER.md](CLIP_CLASSIFIER.md).
+
 This repository contains the code and trained weights for [Sound Event Detector](#sound-event-detector) and [Sound Event Synthesizer](#sound-event-synthesizer) VAE models, trained via Multi-Task Learning on the DCASE Task4 2022 dataset. This README contains instructions for installation, along with inference and training instructions for both models.
 
 ## Installation

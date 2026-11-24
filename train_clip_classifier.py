@@ -1,0 +1,403 @@
+"""Train only clip-level labels; no VAE, decoder, or unlabeled-audio objective."""
+import argparse
+import json
+import sys
+import math
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+import tensorflow as tf
+
+from clip_classifier.data import (FEATURE_CONFIG, LABELS, BalancedBatchSampler, add_training_sources, batches, read_manifest,
+                                  training_statistics)
+from clip_classifier.model import build_inspection_model, build_models
+from clip_classifier.checkpoint import load_checkpoint, save_checkpoint
+from clip_classifier.losses import FrequencyWeightedBCE, frequency_weight_statistics
+
+
+@tf.keras.utils.register_keras_serializable(package='ClipClassifier')
+def batch_mean_bce(targets, logits):
+    """Sum independent class losses per clip, then average clips in the batch."""
+    elementwise = tf.nn.sigmoid_cross_entropy_with_logits(
+        labels=tf.cast(targets, logits.dtype), logits=logits)
+    return tf.reduce_mean(tf.reduce_sum(elementwise, axis=-1))
+
+
+def clip_metrics(targets, probabilities, threshold=0.5):
+    truth, predicted = targets.astype(bool), probabilities >= threshold
+    tp = (truth & predicted).sum(axis=0)
+    fp = (~truth & predicted).sum(axis=0)
+    fn = (truth & ~predicted).sum(axis=0)
+    tn = (~truth & ~predicted).sum(axis=0)
+    denominator = 2 * tp + fp + fn
+    f1 = np.divide(2 * tp, denominator, out=np.zeros(len(LABELS)), where=denominator != 0)
+    return dict(macro_f1=float(f1.mean()),
+                micro_f1=float(2 * tp.sum() / max(1, denominator.sum())), threshold=threshold,
+                classes={label: dict(f1=float(f1[i]), positive_clips=int(truth[:, i].sum()),
+                                    predicted_positive_clips=int(predicted[:, i].sum()),
+                                    precision=float(tp[i] / max(1, tp[i] + fp[i])),
+                                    recall=float(tp[i] / max(1, tp[i] + fn[i])),
+                                    tp=int(tp[i]), fp=int(fp[i]), fn=int(fn[i]), tn=int(tn[i]))
+                         for i, label in enumerate(LABELS)})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--audio-dir', type=Path)
+    parser.add_argument('--metadata', type=Path)
+    parser.add_argument('--output-dir', type=Path)
+    parser.add_argument('--resume', type=Path, help='Resume this run from its last completed epoch checkpoint')
+    parser.add_argument('--patience', type=int, help='Stop after N epochs without lower validation BCE; default: disabled')
+    parser.add_argument('--validation-audio-dir', type=Path)
+    parser.add_argument('--validation-metadata', type=Path)
+    parser.add_argument('--validation-fraction', type=float, default=0.2)
+    dataset_root = Path(__file__).resolve().parent.parent / 'data/desed_2022'
+    parser.add_argument('--include-strong-real', action='store_true',
+                        help='Add real strong annotations reduced to clip-presence targets')
+    parser.add_argument('--strong-real-audio-dir', type=Path,
+                        default=dataset_root / 'audio/train/strong_label_real')
+    parser.add_argument('--strong-real-metadata', type=Path,
+                        default=dataset_root / 'downloads/audioset_strong.tsv')
+    parser.add_argument('--include-synthetic', action='store_true',
+                        help='Add extracted synthetic soundscapes with clip-presence targets')
+    parser.add_argument('--synthetic-audio-dir', type=Path,
+                        default=dataset_root / 'dcase_synth/audio/train/synthetic21_train/soundscapes')
+    parser.add_argument('--synthetic-metadata', type=Path,
+                        default=dataset_root / 'dcase_synth/metadata/train/synthetic21_train/soundscapes.tsv')
+    parser.add_argument('--epochs', type=int, default=50)
+    parser.add_argument('--batch-size', type=int, default=20)
+    parser.add_argument('--batch-sampling', choices=['balanced', 'shuffle'], default='shuffle',
+                        help='Training sampling: shuffle (default) or exactly balanced class counts')
+    parser.add_argument('--class-weighting', choices=['none', 'balanced'], default='none',
+                        help='Optional training-frequency weights for positive/negative BCE terms')
+    parser.add_argument('--learning-rate', type=float, default=1e-4)
+    parser.add_argument('--dimension', type=int, default=128)
+    parser.add_argument('--encoder', choices=['transformer', 'bigru'], default='transformer',
+                        help='Encoder type; bigru uses dimension/2 GRU units in each direction')
+    parser.add_argument('--speech-head', choices=['attention', 'mlp'], default='attention',
+                        help='Use class attention for Speech (default) or separate masked mean/max + MLP')
+    parser.add_argument('--speech-hidden-units', type=int, default=128,
+                        help='Hidden units in the optional speech MLP (default: 128)')
+    parser.add_argument('--heads', type=int, default=4)
+    parser.add_argument('--queries-per-class', type=int, default=1,
+                        help='Learned pooling vectors per class, concatenated before classification (default: 1)')
+    parser.add_argument('--query-aggregation', choices=['concat', 'sum'], default='concat',
+                        help='Concatenate pooled summaries, or sum scores before one temporal softmax')
+    parser.add_argument('--normalize-queries', action='store_true',
+                        help='L2-normalize each query before scoring encoder frames (default: disabled)')
+    parser.add_argument('--orthogonality-weight', type=float, default=0.0,
+                        help='Weight of within-class normalized-query orthogonality penalty (default: 0)')
+    parser.add_argument('--attention-smoothness-weight', type=float, default=0.0,
+                        help='Weight of squared adjacent attention differences (default: 0, disabled)')
+    parser.add_argument('--layers', type=int, default=2)
+    parser.add_argument('--feedforward', type=int, default=512)
+    parser.add_argument('--dropout', type=float, default=0.1)
+    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--threshold', type=float, default=0.5,
+                        help='Probability threshold for validation F1 (default: 0.5)')
+    args = parser.parse_args()
+    saved_config = None
+    if args.resume:
+        if not (args.resume / 'last.keras').is_file():
+            parser.error('No last.keras resume checkpoint in this run. Older best.keras files do not '
+                         'contain the full training state needed for exact resuming.')
+        saved_config = json.loads((args.resume / 'config.json').read_text())
+        if (saved_config.get('loss_reduction') != 'sum_over_classes_mean_over_batch'
+                or saved_config.get('features') != FEATURE_CONFIG or saved_config.get('labels') != LABELS):
+            parser.error('Saved objective, preprocessing, or label order does not match this implementation')
+        allowed = {'resume', 'epochs', 'patience'}
+        for token in sys.argv[1:]:
+            if token.startswith('--') and token.split('=')[0][2:].replace('-', '_') not in allowed:
+                parser.error('With --resume, only --epochs and --patience may be supplied; other settings '
+                             'come from the saved configuration')
+        supplied = {token.split('=')[0] for token in sys.argv[1:]}
+        for key in vars(args):
+            if key in allowed:
+                continue
+            if key in saved_config:
+                value = saved_config[key]
+                if key in ('audio_dir', 'metadata', 'output_dir', 'validation_audio_dir', 'validation_metadata',
+                           'strong_real_audio_dir', 'strong_real_metadata', 'synthetic_audio_dir', 'synthetic_metadata'):
+                    value = Path(value) if value else None
+                setattr(args, key, value)
+        args.output_dir = args.resume
+        if '--epochs' not in supplied:
+            args.epochs = saved_config['epochs']
+        if '--patience' not in supplied:
+            args.patience = saved_config.get('patience')
+    elif not all((args.audio_dir, args.metadata, args.output_dir)):
+        parser.error('--audio-dir, --metadata, and --output-dir are required for a new run')
+    if args.patience is not None and args.patience < 1:
+        parser.error('--patience must be a positive integer')
+    if args.queries_per_class < 1:
+        parser.error('--queries-per-class must be a positive integer')
+    if args.speech_hidden_units < 1:
+        parser.error('--speech-hidden-units must be a positive integer')
+    if not math.isfinite(args.orthogonality_weight) or args.orthogonality_weight < 0:
+        parser.error('--orthogonality-weight must be finite and nonnegative')
+    if not math.isfinite(args.attention_smoothness_weight) or args.attention_smoothness_weight < 0:
+        parser.error('--attention-smoothness-weight must be finite and nonnegative')
+    if args.orthogonality_weight > 0 and args.queries_per_class > args.dimension:
+        parser.error('Orthogonal query count cannot exceed --dimension')
+    if not 0 <= args.threshold <= 1:
+        parser.error('--threshold must be a finite value between 0 and 1')
+    if args.epochs < 1 or args.batch_size < 1 or args.learning_rate <= 0:
+        parser.error('epochs, batch-size, and learning-rate must be positive')
+    if bool(args.validation_audio_dir) != bool(args.validation_metadata):
+        parser.error('Supply both validation arguments or neither')
+    if not 0 < args.validation_fraction < 1:
+        parser.error('validation-fraction must be between 0 and 1')
+    if not args.resume and args.output_dir.exists() and any(args.output_dir.iterdir()):
+        parser.error('output-dir must be empty or new; existing runs are never overwritten')
+    tf.keras.utils.set_random_seed(args.seed)
+    tf.config.experimental.enable_op_determinism()
+    if args.resume:
+        manifest = json.loads((args.output_dir / 'split_manifest.json').read_text())
+        train, validation = manifest['train'], manifest['validation']
+        additional_reports = manifest.get('additional_source_reports', {})
+        missing, missing_validation = manifest['missing_training_source'], manifest['missing_validation_source']
+        absent = [r['path'] for r in train + validation if not Path(r['path']).is_file()]
+        if absent:
+            parser.error(f'Saved split audio is missing: {absent[0]}')
+    else:
+        records, missing = read_manifest(args.metadata, args.audio_dir)
+    if not args.resume and args.validation_metadata:
+        train = records
+        validation, missing_validation = read_manifest(args.validation_metadata, args.validation_audio_dir)
+        if {r['filename'] for r in train} & {r['filename'] for r in validation}:
+            parser.error('Training and validation filenames overlap')
+    elif not args.resume:
+        if len(records) < 2:
+            parser.error('Need at least two available clips for train/validation splitting')
+        indices = np.random.default_rng(args.seed).permutation(len(records))
+        size = max(1, min(len(records) - 1, round(len(records) * args.validation_fraction)))
+        validation = [records[i] for i in indices[:size]]
+        train = [records[i] for i in indices[size:]]
+        missing_validation = []
+    if not args.resume:
+        sources = []
+        if args.include_strong_real:
+            sources.append(('strong_real', args.strong_real_metadata, args.strong_real_audio_dir))
+        if args.include_synthetic:
+            sources.append(('synthetic', args.synthetic_metadata, args.synthetic_audio_dir))
+        try:
+            train, validation, additional_reports = add_training_sources(train, validation, sources)
+        except ValueError as error:
+            parser.error(str(error))
+    if not train or not validation:
+        parser.error('Training and validation must both contain available audio')
+    try:
+        sampler = BalancedBatchSampler(train, args.batch_size) if args.batch_sampling == 'balanced' else None
+    except ValueError as error:
+        parser.error(str(error))
+    weight_statistics = (saved_config.get('class_weight_statistics') if args.resume else
+                         frequency_weight_statistics(train, balanced=args.class_weighting == 'balanced'))
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
+    config.update(labels=LABELS, features=FEATURE_CONFIG, checkpoint_selection='lowest_validation_bce',
+                  loss_reduction='sum_over_classes_mean_over_batch',
+                  tensorflow_version=tf.__version__, normalization='per-mel-bin training frames only')
+    config['training_source_counts'] = dict(Counter(record.get('source', 'weak') for record in train))
+    config['source_sampling'] = 'pooled_clip_sampling; no source-frequency weights'
+    config['class_weight_statistics'] = weight_statistics
+    if not args.resume:
+        (args.output_dir / 'config.json').write_text(json.dumps(config, indent=2))
+        (args.output_dir / 'split_manifest.json').write_text(json.dumps(
+            dict(train=train, validation=validation, missing_training_source=missing,
+                 missing_validation_source=missing_validation,
+                 additional_source_reports=additional_reports), indent=2))
+    print(f'Training sources: {config["training_source_counts"]}', flush=True)
+    if args.class_weighting == 'balanced':
+        if weight_statistics is None:
+            parser.error('Saved frequency-weighting statistics are missing')
+        print('BCE class weights from training clips only (positive / negative):', flush=True)
+        for i, label in enumerate(LABELS):
+            print(f'  {label}: {weight_statistics["positive_weights"][i]:.6f} / '
+                  f'{weight_statistics["negative_weights"][i]:.6f}', flush=True)
+    for source, report in additional_reports.items():
+        print(f'  {source}: added={report["included"]}, missing={len(report["missing"])}, '
+              f'excluded validation overlap={len(report["excluded_validation_overlap"])}, '
+              f'excluded training duplicates={len(report["excluded_training_duplicate"])}', flush=True)
+    for name, split in [('train', train), ('validation', validation)]:
+        support = np.asarray([r['target'] for r in split]).sum(axis=0)
+        print(f'{name}: {len(split)} clips; positive support {dict(zip(LABELS, support.tolist()))}', flush=True)
+        if np.any(support == 0):
+            print(f'WARNING: {name} has classes without positive examples; see saved metrics.', flush=True)
+    print(f'Missing source audio excluded: {len(missing) + len(missing_validation)}', flush=True)
+    cache = args.output_dir / 'feature_cache'
+    if args.resume:
+        statistics = np.load(args.output_dir / 'normalization.npz', allow_pickle=False)
+        mean, std = statistics['mean'], statistics['std']
+        model, state = load_checkpoint(args.output_dir)
+        optimizer = model.optimizer
+        start_epoch, best = state['completed_epochs'], state['best_validation_bce']
+        bad_epochs, history = state['bad_epochs'], state['history']
+        if '--epochs' not in supplied:
+            args.epochs = state.get('target_epochs', args.epochs)
+        if '--patience' not in supplied:
+            args.patience = state.get('patience', args.patience)
+        print(f'Resuming after epoch {start_epoch}; optimizer updates={int(optimizer.iterations.numpy())}', flush=True)
+        with (args.output_dir / 'resume_events.jsonl').open('a') as output:
+            output.write(json.dumps(dict(completed_epochs=start_epoch, target_epochs=args.epochs,
+                                         patience=args.patience))+'\n')
+    else:
+        mean, std = training_statistics(train, cache)
+        np.savez(args.output_dir / 'normalization.npz', mean=mean, std=std)
+        model, _ = build_models(dimension=args.dimension, heads=args.heads, layers=args.layers,
+                                feedforward=args.feedforward, dropout=args.dropout,
+                                queries_per_class=args.queries_per_class, encoder=args.encoder,
+                                query_aggregation=args.query_aggregation,
+                                orthogonality_weight=args.orthogonality_weight,
+                                normalize_queries=args.normalize_queries,
+                                attention_smoothness_weight=args.attention_smoothness_weight,
+                                speech_head=args.speech_head, speech_hidden_units=args.speech_hidden_units)
+        optimizer = tf.keras.optimizers.Adam(learning_rate=args.learning_rate, clipnorm=1.0)
+        objective_loss = (FrequencyWeightedBCE(weight_statistics['positive_weights'], weight_statistics['negative_weights'])
+                          if args.class_weighting == 'balanced' else batch_mean_bce)
+        model.compile(optimizer=optimizer, loss=objective_loss)
+        optimizer.build(model.trainable_variables)
+        start_epoch, best, bad_epochs, history = 0, float('inf'), 0, []
+        save_checkpoint(model, args.output_dir, dict(completed_epochs=0, best_validation_bce=best,
+                                                    bad_epochs=0, history=history,
+                                                    target_epochs=args.epochs, patience=args.patience))
+    objective_loss = model.loss
+    if isinstance(objective_loss, FrequencyWeightedBCE) != (args.class_weighting == 'balanced'):
+        parser.error('Saved model BCE weighting does not match the run configuration')
+    head = model.get_layer('class_attention')
+    training_view = build_inspection_model(model)
+
+    @tf.function(reduce_retracing=True)
+    def train_step(inputs, targets):
+        with tf.GradientTape() as tape:
+            logits, weights = training_view(inputs, training=True)
+            raw_terms = tf.nn.sigmoid_cross_entropy_with_logits(labels=tf.cast(targets, logits.dtype), logits=logits)
+            weighted_terms = objective_loss.elementwise(targets, logits) if isinstance(objective_loss, FrequencyWeightedBCE) else raw_terms
+            bce = tf.reduce_mean(tf.reduce_sum(raw_terms, axis=-1))
+            weighted_bce = tf.reduce_mean(tf.reduce_sum(weighted_terms, axis=-1))
+            orthogonality, smoothness = head.weighted_penalties(weights, inputs['valid_frames'])
+            loss = weighted_bce + orthogonality + smoothness
+        gradients = tape.gradient(loss, model.trainable_variables)
+        optimizer.apply_gradients(zip(gradients, model.trainable_variables))
+        class_bce = tf.reduce_mean(raw_terms, axis=0)
+        return bce, class_bce, orthogonality, smoothness, weighted_bce, tf.reduce_mean(weighted_terms, axis=0)
+
+    if args.patience is not None and bad_epochs >= args.patience:
+        print('Saved patience counter has reached the limit; increase --patience to continue.', flush=True)
+        return
+    for epoch in range(start_epoch, args.epochs):
+        training_loss = 0.0
+        training_weighted_loss = 0.0
+        training_penalty = 0.0
+        training_smoothness = 0.0
+        training_class_loss = np.zeros(len(LABELS), dtype=np.float64)
+        training_weighted_class_loss = np.zeros(len(LABELS), dtype=np.float64)
+        training_samples = 0
+        training_positive_draws = np.zeros(len(LABELS), dtype=int)
+        for inputs, targets in batches(train, cache, mean, std, args.batch_size, args.seed + epoch, sampler):
+            loss, class_loss, penalty, smoothness, weighted_loss, weighted_class_loss = train_step(inputs, targets)
+            training_loss += float(loss) * len(targets)
+            training_weighted_loss += float(weighted_loss) * len(targets)
+            training_penalty += float(penalty) * len(targets)
+            training_smoothness += float(smoothness) * len(targets)
+            training_class_loss += class_loss.numpy() * len(targets)
+            training_weighted_class_loss += weighted_class_loss.numpy() * len(targets)
+            training_samples += len(targets)
+            training_positive_draws += targets.sum(axis=0).astype(int)
+        validation_loss, truth, predictions = 0.0, [], []
+        validation_class_loss = np.zeros(len(LABELS), dtype=np.float64)
+        validation_weighted_class_loss = np.zeros(len(LABELS), dtype=np.float64)
+        validation_weighted_loss = 0.0
+        validation_orthogonality = validation_smoothness = 0.0
+        for inputs, targets in batches(validation, cache, mean, std, args.batch_size):
+            logits, weights = training_view(inputs, training=False)
+            orthogonality, smoothness = head.weighted_penalties(weights, inputs['valid_frames'])
+            validation_orthogonality += float(orthogonality) * len(targets)
+            validation_smoothness += float(smoothness) * len(targets)
+            raw_terms = tf.nn.sigmoid_cross_entropy_with_logits(labels=tf.cast(targets, logits.dtype), logits=logits)
+            weighted_terms = objective_loss.elementwise(targets, logits) if isinstance(objective_loss, FrequencyWeightedBCE) else raw_terms
+            validation_loss += float(tf.reduce_sum(raw_terms))
+            validation_weighted_loss += float(tf.reduce_sum(weighted_terms))
+            validation_class_loss += tf.reduce_sum(raw_terms, axis=0).numpy()
+            validation_weighted_class_loss += tf.reduce_sum(weighted_terms, axis=0).numpy()
+            truth.append(targets)
+            predictions.append(tf.sigmoid(logits).numpy())
+        targets, probabilities = np.concatenate(truth), np.concatenate(predictions)
+        metrics = clip_metrics(targets, probabilities, threshold=args.threshold)
+        metrics.update(epoch=epoch + 1, train_bce=training_loss / training_samples,
+                       validation_bce=validation_loss / len(validation), training_samples_drawn=training_samples)
+        metrics['train_weighted_bce'] = training_weighted_loss / training_samples
+        metrics['validation_weighted_bce'] = validation_weighted_loss / len(validation)
+        metrics['train_weighted_orthogonality'] = training_penalty / training_samples
+        metrics['validation_weighted_orthogonality'] = validation_orthogonality / len(validation)
+        metrics['train_weighted_attention_smoothness'] = training_smoothness / training_samples
+        metrics['validation_weighted_attention_smoothness'] = validation_smoothness / len(validation)
+        metrics['train_objective'] = (metrics['train_weighted_bce'] + metrics['train_weighted_orthogonality']
+                                      + metrics['train_weighted_attention_smoothness'])
+        metrics['validation_objective'] = (metrics['validation_weighted_bce'] + metrics['validation_weighted_orthogonality']
+                                           + metrics['validation_weighted_attention_smoothness'])
+        for i, label in enumerate(LABELS):
+            metrics['classes'][label].update(train_bce=float(training_class_loss[i] / training_samples),
+                                            train_weighted_bce=float(training_weighted_class_loss[i] / training_samples),
+                                            validation_weighted_bce=float(validation_weighted_class_loss[i] / len(validation)),
+                                            training_positive_draws=int(training_positive_draws[i]),
+                                            validation_bce=float(validation_class_loss[i] / len(validation)))
+        if not np.isfinite(metrics['validation_objective']) or not np.isfinite(metrics['train_objective']):
+            raise RuntimeError('Nonfinite loss; run stopped')
+        new_best = metrics['validation_bce'] < best
+        best_record = metrics if new_best else min(history, key=lambda row: row['validation_bce'])
+        metrics.update(best_epoch=best_record['epoch'],
+                       best_validation_bce=best_record['validation_bce'],
+                       best_macro_f1=best_record['macro_f1'], is_new_best=new_best)
+        with (args.output_dir / 'history.jsonl').open('a') as output:
+            output.write(json.dumps(metrics) + '\n')
+        print(f'Epoch {epoch+1}/{args.epochs}: train BCE={metrics["train_bce"]:.4f}, '
+              f'validation BCE={metrics["validation_bce"]:.4f}, '
+              f'macro F1={metrics["macro_f1"]:.4f} (threshold={args.threshold:g})', flush=True)
+        if args.class_weighting == 'balanced':
+            print(f'  Frequency-weighted BCE: train={metrics["train_weighted_bce"]:.4f}, '
+                  f'validation={metrics["validation_weighted_bce"]:.4f} '
+                  '(checkpoint selection still uses unweighted validation BCE)', flush=True)
+        print(f'  Weighted orthogonality: train={metrics["train_weighted_orthogonality"]:.6e}, '
+              f'validation={metrics["validation_weighted_orthogonality"]:.6e}', flush=True)
+        print(f'  Weighted attention smoothness: train={metrics["train_weighted_attention_smoothness"]:.6e}, '
+              f'validation={metrics["validation_weighted_attention_smoothness"]:.6e}; '
+              f'total train objective={metrics["train_objective"]:.4f}', flush=True)
+        print(f'  Training positive draws: {dict(zip(LABELS, training_positive_draws.tolist()))}', flush=True)
+        print('  Per-class metrics (P/R/F1 and counts refer to validation):', flush=True)
+        weighted_header = f' {"WTrain":>9} {"WVal":>9}' if args.class_weighting == 'balanced' else ''
+        print(f'  {"Class":27} {"Train BCE":>9} {"Val BCE":>9}' + weighted_header + f' {"P":>7} {"R":>7} '
+              f'{"F1":>7} {"Actual+":>8} {"Pred+":>7} {"TP":>5} {"FP":>5} {"FN":>5}', flush=True)
+        for label, values in metrics['classes'].items():
+            weighted_values = (f' {values["train_weighted_bce"]:9.4f} {values["validation_weighted_bce"]:9.4f}'
+                               if args.class_weighting == 'balanced' else '')
+            print(f'  {label:27} {values["train_bce"]:9.4f} {values["validation_bce"]:9.4f}' + weighted_values + ' '
+                  f'{values["precision"]:7.3f} {values["recall"]:7.3f} {values["f1"]:7.3f} '
+                  f'{values["positive_clips"]:8d} {values["predicted_positive_clips"]:7d} '
+                  f'{values["tp"]:5d} {values["fp"]:5d} {values["fn"]:5d}', flush=True)
+        if new_best:
+            bad_epochs = 0
+            best = metrics['validation_bce']
+            model.save(args.output_dir / 'best.keras')
+            (args.output_dir / 'best_metrics.json').write_text(json.dumps(metrics, indent=2))
+            np.savez(args.output_dir / 'validation_predictions.npz', targets=targets,
+                     probabilities=probabilities, filenames=np.asarray([r['filename'] for r in validation]))
+        else:
+            bad_epochs += 1
+        history.append(metrics)
+        save_checkpoint(model, args.output_dir, dict(completed_epochs=epoch+1, best_validation_bce=best,
+                                                    bad_epochs=bad_epochs, history=history,
+                                                    target_epochs=args.epochs, patience=args.patience))
+        print(f'  Best so far: epoch {metrics["best_epoch"]} | '
+              f'validation BCE={metrics["best_validation_bce"]:.4f} | '
+              f'macro F1={metrics["best_macro_f1"]:.4f}'
+              + (' [NEW BEST]' if new_best else '')
+              + ' (selected by lowest validation BCE)', flush=True)
+        if args.patience is not None and bad_epochs >= args.patience:
+            print(f'Early stopping: validation BCE has not improved for {bad_epochs} epochs.', flush=True)
+            break
+    print(f'Best model: {args.output_dir / "best.keras"}', flush=True)
+
+
+if __name__ == '__main__':
+    main()

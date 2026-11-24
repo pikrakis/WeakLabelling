@@ -1,0 +1,267 @@
+"""Transformer or bidirectional GRU with configurable class attention pooling."""
+import tensorflow as tf
+import math
+
+
+@tf.keras.utils.register_keras_serializable(package='ClipClassifier')
+class PositionEncoding(tf.keras.layers.Layer):
+    def call(self, inputs):
+        features, valid = inputs
+        dimension = tf.shape(features)[-1]
+        position = tf.cast(tf.range(tf.shape(features)[1])[:, None], features.dtype)
+        coordinate = tf.range(dimension)[None, :]
+        exponent = tf.cast(2 * (coordinate // 2), features.dtype) / tf.cast(dimension, features.dtype)
+        angle = position / tf.pow(tf.cast(10000, features.dtype), exponent)
+        encoding = tf.where(coordinate % 2 == 0, tf.sin(angle), tf.cos(angle))
+        return tf.where(valid[..., None], features + encoding[None], tf.zeros_like(features))
+
+
+@tf.keras.utils.register_keras_serializable(package='ClipClassifier')
+class TransformerBlock(tf.keras.layers.Layer):
+    def __init__(self, dimension, heads, feedforward, dropout=0.1, **kwargs):
+        super().__init__(**kwargs)
+        self.dimension, self.heads = dimension, heads
+        self.feedforward, self.dropout_rate = feedforward, dropout
+        self.norm1 = tf.keras.layers.LayerNormalization(epsilon=1e-6)
+        self.norm2 = tf.keras.layers.LayerNormalization(epsilon=1e-6)
+        self.attention = tf.keras.layers.MultiHeadAttention(
+            num_heads=heads, key_dim=dimension // heads, dropout=dropout)
+        self.ffn = tf.keras.Sequential([
+            tf.keras.layers.Dense(feedforward, activation='gelu'),
+            tf.keras.layers.Dropout(dropout), tf.keras.layers.Dense(dimension)])
+        self.drop1 = tf.keras.layers.Dropout(dropout)
+        self.drop2 = tf.keras.layers.Dropout(dropout)
+
+    def build(self, input_shape):
+        shape = input_shape[0]
+        self.norm1.build(shape)
+        self.norm2.build(shape)
+        self.attention.build(shape, shape)
+        self.ffn.build(shape)
+        super().build(input_shape)
+
+    def call(self, inputs, training=None):
+        features, valid = inputs
+        hidden = self.norm1(features)
+        attended = self.attention(hidden, hidden, attention_mask=valid[:, None, :], training=training)
+        hidden = features + self.drop1(attended, training=training)
+        hidden = hidden + self.drop2(self.ffn(self.norm2(hidden), training=training), training=training)
+        return tf.where(valid[..., None], hidden, tf.zeros_like(hidden))
+
+    def get_config(self):
+        return dict(super().get_config(), dimension=self.dimension, heads=self.heads,
+                    feedforward=self.feedforward, dropout=self.dropout_rate)
+
+
+@tf.keras.utils.register_keras_serializable(package='ClipClassifier')
+class BiGRUBlock(tf.keras.layers.Layer):
+    """Concatenate forward/backward states, preserving the requested width."""
+    def __init__(self, dimension, dropout=0.1, **kwargs):
+        super().__init__(**kwargs)
+        self.dimension, self.dropout_rate = dimension, dropout
+        self.rnn = tf.keras.layers.Bidirectional(tf.keras.layers.GRU(
+            dimension // 2, return_sequences=True, dropout=dropout,
+            zero_output_for_mask=True), merge_mode='concat')
+
+    def build(self, input_shape):
+        self.rnn.build(input_shape[0])
+        super().build(input_shape)
+
+    def call(self, inputs, training=None):
+        features, valid = inputs
+        hidden = self.rnn(features, mask=valid, training=training)
+        return tf.where(valid[..., None], hidden, tf.zeros_like(hidden))
+
+    def get_config(self):
+        return dict(super().get_config(), dimension=self.dimension, dropout=self.dropout_rate)
+
+
+@tf.keras.utils.register_keras_serializable(package='ClipClassifier')
+class ClassAttentionPooling(tf.keras.layers.Layer):
+    """Concatenate K pooled summaries per class; weights are [B,T,C,K] for K>1.
+
+    K=1 preserves the original parameter shapes and [B,T,C] attention export,
+    allowing existing single-query checkpoints to load without conversion.
+    """
+    def __init__(self, classes, queries_per_class=1, query_aggregation='concat',
+                 orthogonality_weight=0.0, normalize_queries=False,
+                 attention_smoothness_weight=0.0, **kwargs):
+        super().__init__(**kwargs)
+        if not isinstance(queries_per_class, int) or queries_per_class < 1:
+            raise ValueError('queries_per_class must be a positive integer')
+        self.classes = classes
+        self.queries_per_class = queries_per_class
+        if query_aggregation not in ('concat', 'sum'):
+            raise ValueError('query_aggregation must be concat or sum')
+        if not math.isfinite(orthogonality_weight) or orthogonality_weight < 0:
+            raise ValueError('orthogonality_weight must be finite and nonnegative')
+        self.query_aggregation = query_aggregation
+        self.orthogonality_weight = orthogonality_weight
+        self.normalize_queries = normalize_queries
+        if not math.isfinite(attention_smoothness_weight) or attention_smoothness_weight < 0:
+            raise ValueError('attention_smoothness_weight must be finite and nonnegative')
+        self.attention_smoothness_weight = attention_smoothness_weight
+
+    def build(self, input_shape):
+        dimension = input_shape[0][-1]
+        if self.orthogonality_weight and self.queries_per_class > dimension:
+            raise ValueError('Orthogonal query count cannot exceed the feature dimension')
+        query_shape = ((self.classes, dimension) if self.queries_per_class == 1 else
+                       (self.classes, self.queries_per_class, dimension))
+        self.queries = self.add_weight(name='queries', shape=query_shape, initializer='glorot_uniform')
+        width = self.queries_per_class * dimension if self.query_aggregation == 'concat' else dimension
+        self.classifiers = self.add_weight(name='classifiers', shape=(self.classes, width), initializer='glorot_uniform')
+        self.bias = self.add_weight(name='bias', shape=(self.classes,), initializer='zeros')
+        super().build(input_shape)
+
+    def orthogonality_penalty(self):
+        """Sum class penalties; normalize query directions and average ordered pairs.
+
+        Diagonal terms are zero for nonzero normalized queries, but keep an
+        all-zero query set from giving a misleading zero penalty.
+        """
+        if self.queries_per_class == 1:
+            return tf.zeros((), dtype=self.queries.dtype)
+        normalized = tf.math.l2_normalize(self.queries, axis=-1, epsilon=1e-12)
+        gram = tf.einsum('ckd,cjd->ckj', normalized, normalized)
+        difference = gram - tf.eye(self.queries_per_class, dtype=gram.dtype)[None]
+        return tf.reduce_sum(tf.square(difference)) / (self.queries_per_class * (self.queries_per_class - 1))
+
+    @staticmethod
+    def smoothness_penalty(weights, valid):
+        """Sum valid adjacent differences squared over time/classes; mean queries/clips."""
+        if weights.shape.rank == 3:
+            weights = weights[..., None]
+        adjacent = valid[:, 1:] & valid[:, :-1]
+        differences = weights[:, 1:] - weights[:, :-1]
+        squared = tf.where(adjacent[..., None, None], tf.square(differences),
+                           tf.zeros_like(differences))
+        per_clip_query = tf.reduce_sum(squared, axis=[1, 2])
+        return tf.reduce_mean(per_clip_query)
+
+    def weighted_penalties(self, weights, valid):
+        zero = tf.zeros((), dtype=weights.dtype)
+        orthogonality = (self.orthogonality_weight * self.orthogonality_penalty()
+                         if self.orthogonality_weight else zero)
+        smoothness = (self.attention_smoothness_weight * self.smoothness_penalty(weights, valid)
+                      if self.attention_smoothness_weight else zero)
+        return orthogonality, smoothness
+
+    def call(self, inputs):
+        features, valid = inputs
+        tf.debugging.assert_equal(tf.reduce_all(tf.reduce_any(valid, axis=1)), True,
+                                  message='Each clip must have at least one valid frame')
+        queries = self.queries[:, None, :] if self.queries_per_class == 1 else self.queries
+        if self.normalize_queries:
+            queries = tf.math.l2_normalize(queries, axis=-1, epsilon=1e-12)
+        scores = tf.einsum('btd,ckd->btck', features, queries)
+        scores /= tf.sqrt(tf.cast(tf.shape(features)[-1], features.dtype))
+        if self.query_aggregation == 'sum':
+            # Sum raw dot-product scores BEFORE masking and temporal softmax.
+            scores = tf.reduce_sum(scores, axis=-1)
+            scores = tf.where(valid[..., None], scores, tf.cast(-1e9, scores.dtype))
+            weights = tf.nn.softmax(scores, axis=1)
+            pooled = tf.einsum('btc,btd->bcd', weights, features)
+        else:
+            scores = tf.where(valid[..., None, None], scores, tf.cast(-1e9, scores.dtype))
+            weights = tf.nn.softmax(scores, axis=1)
+            pooled = tf.einsum('btck,btd->bckd', weights, features)
+            pooled = tf.reshape(pooled, [tf.shape(features)[0], self.classes,
+                                         self.queries_per_class * tf.shape(features)[-1]])
+        if self.orthogonality_weight:
+            self.add_loss(self.orthogonality_weight * self.orthogonality_penalty())
+        if self.attention_smoothness_weight:
+            self.add_loss(self.attention_smoothness_weight * self.smoothness_penalty(weights, valid))
+        logits = tf.einsum('bcd,cd->bc', pooled, self.classifiers) + self.bias
+        if self.query_aggregation == 'concat' and self.queries_per_class == 1:
+            weights = weights[..., 0]
+        return logits, weights
+
+    def get_config(self):
+        return dict(super().get_config(), classes=self.classes, queries_per_class=self.queries_per_class,
+                    query_aggregation=self.query_aggregation, orthogonality_weight=self.orthogonality_weight,
+                    normalize_queries=self.normalize_queries,
+                    attention_smoothness_weight=self.attention_smoothness_weight)
+
+
+@tf.keras.utils.register_keras_serializable(package='ClipClassifier')
+class SpeechPoolingHead(tf.keras.layers.Layer):
+    """No attention: masked temporal mean/max, an MLP, and one speech logit."""
+    def __init__(self, hidden_units=128, dropout=0.1, **kwargs):
+        super().__init__(**kwargs)
+        self.hidden_units, self.dropout_rate = hidden_units, dropout
+        self.hidden = tf.keras.layers.Dense(hidden_units, activation='relu')
+        self.dropout = tf.keras.layers.Dropout(dropout)
+        self.classifier = tf.keras.layers.Dense(1)
+
+    def build(self, input_shape):
+        dimension = input_shape[0][-1]
+        self.hidden.build((None, 2 * dimension))
+        self.classifier.build((None, self.hidden_units))
+        super().build(input_shape)
+
+    def call(self, inputs, training=None):
+        features, valid = inputs
+        count = tf.reduce_sum(tf.cast(valid, features.dtype), axis=1, keepdims=True)
+        tf.debugging.assert_positive(count, message='Speech pooling needs at least one valid frame')
+        mean = tf.reduce_sum(tf.where(valid[..., None], features, tf.zeros_like(features)), axis=1) / count
+        maximum = tf.reduce_max(tf.where(valid[..., None], features,
+                                         tf.cast(float('-inf'), features.dtype)), axis=1)
+        pooled = tf.concat([mean, maximum], axis=-1)
+        return self.classifier(self.dropout(self.hidden(pooled), training=training))
+
+    def get_config(self):
+        return dict(super().get_config(), hidden_units=self.hidden_units, dropout=self.dropout_rate)
+
+
+def build_inspection_model(model):
+    """Keep ALL class logits, but expose only classes that actually use attention."""
+    return tf.keras.Model(model.input, [model.output, model.get_layer('class_attention').output[1]],
+                          name='clip_attention_inspector')
+
+
+def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
+                 feedforward=512, dropout=0.1, queries_per_class=1, encoder='transformer',
+                 query_aggregation='concat', orthogonality_weight=0.0, normalize_queries=False,
+                 attention_smoothness_weight=0.0, speech_head='attention', speech_hidden_units=128):
+    """Return classifier and an inspection model sharing all parameters."""
+    if min(features, classes, dimension, layers) <= 0:
+        raise ValueError('Model dimensions and layer count must be positive')
+    if encoder not in ('transformer', 'bigru'):
+        raise ValueError('encoder must be transformer or bigru')
+    if speech_head not in ('attention', 'mlp'):
+        raise ValueError('speech_head must be attention or mlp')
+    if speech_head == 'mlp' and (classes < 2 or speech_hidden_units < 1):
+        raise ValueError('Separate speech head needs at least two classes and positive hidden units')
+    if not 0 <= dropout < 1:
+        raise ValueError('dropout must be in [0,1)')
+    if encoder == 'transformer' and (heads < 1 or feedforward < 1 or dimension % heads):
+        raise ValueError('Transformer needs positive heads/feedforward and dimension divisible by heads')
+    if encoder == 'bigru' and dimension % 2:
+        raise ValueError('BiGRU dimension must be even: half the units run in each direction')
+    inputs = tf.keras.Input(shape=(None, features), name='features')
+    valid = tf.keras.Input(shape=(None,), dtype='bool', name='valid_frames')
+    hidden = tf.keras.layers.Dense(dimension, name='feature_projection')(inputs)
+    if encoder == 'transformer':
+        hidden = PositionEncoding(name='position_encoding')([hidden, valid])
+        for index in range(layers):
+            hidden = TransformerBlock(dimension, heads, feedforward, dropout,
+                                      name=f'transformer_{index}')([hidden, valid])
+    else:
+        for index in range(layers):
+            hidden = BiGRUBlock(dimension, dropout, name=f'bigru_{index}')([hidden, valid])
+    hidden = tf.keras.layers.LayerNormalization(epsilon=1e-6)(hidden)
+    # Label order in this project is Speech, then the nine other event classes.
+    attention_classes = classes if speech_head == 'attention' else classes - 1
+    logits, weights = ClassAttentionPooling(attention_classes, queries_per_class=queries_per_class,
+                                           query_aggregation=query_aggregation,
+                                           orthogonality_weight=orthogonality_weight,
+                                           normalize_queries=normalize_queries,
+                                           attention_smoothness_weight=attention_smoothness_weight,
+                                           name='class_attention')([hidden, valid])
+    if speech_head == 'mlp':
+        speech_logit = SpeechPoolingHead(speech_hidden_units, dropout, name='speech_head')([hidden, valid])
+        logits = tf.keras.layers.Concatenate(axis=-1, name='class_logits')([speech_logit, logits])
+    model_inputs = {'features': inputs, 'valid_frames': valid}
+    model = tf.keras.Model(model_inputs, logits, name=f'{encoder}_clip_classifier')
+    return model, build_inspection_model(model)

@@ -1,0 +1,51 @@
+"""Optional inverse-frequency weighting for multilabel binary classification."""
+import numpy as np
+import tensorflow as tf
+
+
+def frequency_weight_statistics(records, balanced=False):
+    targets = np.asarray([record['target'] for record in records], dtype=np.float64)
+    if targets.ndim != 2 or not len(targets) or not np.isin(targets, [0, 1]).all():
+        raise ValueError('Frequency weights need nonempty binary training targets')
+    positive = targets.sum(axis=0)
+    negative = len(targets) - positive
+    positive_weights = np.ones(targets.shape[1])
+    negative_weights = np.ones(targets.shape[1])
+    if balanced:
+        both = (positive > 0) & (negative > 0)
+        positive_weights[both] = len(targets) / (2 * positive[both])
+        negative_weights[both] = len(targets) / (2 * negative[both])
+        # No evidence for one outcome: do not invent an infinite weight for it.
+        # Keep the observed outcome at unit weight and the absent outcome at zero.
+        positive_weights[positive == 0] = 0
+        negative_weights[negative == 0] = 0
+    return dict(training_clips=len(targets), positive_counts=positive.astype(int).tolist(),
+                negative_counts=negative.astype(int).tolist(), positive_weights=positive_weights.tolist(),
+                negative_weights=negative_weights.tolist())
+
+
+@tf.keras.utils.register_keras_serializable(package='ClipClassifier')
+class FrequencyWeightedBCE(tf.keras.losses.Loss):
+    """Weight each sample/class label; sum classes, average over batch only."""
+    def __init__(self, positive_weights, negative_weights, name='frequency_weighted_bce',
+                 reduction='sum_over_batch_size', **kwargs):
+        super().__init__(name=name, reduction=reduction, **kwargs)
+        self.positive_weights = list(positive_weights)
+        self.negative_weights = list(negative_weights)
+        values = np.asarray([self.positive_weights, self.negative_weights])
+        if values.ndim != 2 or not values.shape[1] or not np.isfinite(values).all() or (values < 0).any():
+            raise ValueError('BCE weights must be finite nonnegative class vectors of equal length')
+
+    def elementwise(self, targets, logits):
+        targets = tf.cast(targets, logits.dtype)
+        tf.debugging.assert_equal(tf.shape(logits)[-1], len(self.positive_weights))
+        weights = tf.where(targets > 0.5, tf.cast(self.positive_weights, logits.dtype),
+                           tf.cast(self.negative_weights, logits.dtype))
+        return weights * tf.nn.sigmoid_cross_entropy_with_logits(labels=targets, logits=logits)
+
+    def call(self, targets, logits):
+        return tf.reduce_sum(self.elementwise(targets, logits), axis=-1)
+
+    def get_config(self):
+        return dict(super().get_config(), positive_weights=self.positive_weights,
+                    negative_weights=self.negative_weights)

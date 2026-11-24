@@ -1,0 +1,50 @@
+"""Predict clip-level probabilities and thresholded decisions; optionally export attention."""
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import tensorflow as tf
+
+from clip_classifier.data import LABELS, extract_features
+from clip_classifier.model import (BiGRUBlock, ClassAttentionPooling, PositionEncoding,
+                                   SpeechPoolingHead, TransformerBlock, build_inspection_model)
+
+
+def prediction_result(probabilities, threshold):
+    return dict(threshold=threshold, probabilities=dict(zip(LABELS, probabilities.tolist())),
+                predictions=dict(zip(LABELS, (probabilities >= threshold).tolist())))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--run-dir', type=Path, required=True)
+    parser.add_argument('--audio', type=Path, required=True)
+    parser.add_argument('--attention-output', type=Path)
+    parser.add_argument('--threshold', type=float, default=0.5,
+                        help='Class is present when its probability >= threshold (default: 0.5)')
+    args = parser.parse_args()
+    if not 0 <= args.threshold <= 1:
+        parser.error('--threshold must be a finite value between 0 and 1')
+    config = json.loads((args.run_dir / 'config.json').read_text())
+    if config['labels'] != LABELS:
+        raise ValueError('Saved label order does not match this implementation')
+    model = tf.keras.models.load_model(args.run_dir / 'best.keras', compile=False)
+    stats = np.load(args.run_dir / 'normalization.npz', allow_pickle=False)
+    features = (extract_features(args.audio, args.run_dir / 'feature_cache') - stats['mean']) / stats['std']
+    inputs = {'features': features[None], 'valid_frames': np.ones((1, len(features)), dtype=bool)}
+    inspector = build_inspection_model(model)
+    logits, attention = inspector(inputs, training=False)
+    probabilities = tf.sigmoid(logits).numpy()[0]
+    print(json.dumps(prediction_result(probabilities, args.threshold), indent=2))
+    if args.attention_output:
+        attention_labels = LABELS[1:] if any(layer.name == 'speech_head' for layer in model.layers) else LABELS
+        np.savez(args.attention_output, weights=attention.numpy()[0], labels=np.asarray(attention_labels),
+                 queries_per_class=model.get_layer('class_attention').queries_per_class,
+                 query_aggregation=model.get_layer('class_attention').query_aggregation,
+                 normalize_queries=model.get_layer('class_attention').normalize_queries,
+                 frame_step_seconds=384 / 16000)
+
+
+if __name__ == '__main__':
+    main()
