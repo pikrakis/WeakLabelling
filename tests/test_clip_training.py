@@ -37,12 +37,15 @@ class TrainingSmokeTest(unittest.TestCase):
                        '--batch-size', '10', '--dimension', '16', '--heads', '2', '--layers', '1',
                        '--validation-audio-dir', str(root), '--validation-metadata', str(validation_metadata),
                        '--feedforward', '32', '--dropout', '0', '--threshold', '0.7',
-                       '--queries-per-class', '3']
+                       '--queries-per-class', '3', '--cross-class-orthogonality-weight', '0.4']
             trained = subprocess.run(command, cwd=repository, env=env, capture_output=True, text=True, timeout=180)
             self.assertEqual(trained.returncode, 0, trained.stdout + trained.stderr)
             self.assertTrue((run / 'best.keras').exists())
             metrics = json.loads((run / 'best_metrics.json').read_text())
             self.assertTrue(np.isfinite(metrics['validation_bce']))
+            self.assertGreater(metrics['train_weighted_cross_class_orthogonality'], 0)
+            self.assertGreater(metrics['validation_weighted_cross_class_orthogonality'], 0)
+            self.assertEqual(json.loads((run / 'config.json').read_text())['cross_class_orthogonality_weight'], .4)
             self.assertIn('Best so far: epoch 1', trained.stdout)
             self.assertIn('[NEW BEST]', trained.stdout)
             self.assertEqual(metrics['best_epoch'], 1)
@@ -141,10 +144,12 @@ class TrainingSmokeTest(unittest.TestCase):
             self.assertGreaterEqual(regularized_metrics['validation_weighted_attention_smoothness'],0)
             self.assertAlmostEqual(regularized_metrics['train_objective'],regularized_metrics['train_bce']+
                                    regularized_metrics['train_weighted_orthogonality']+
-                                   regularized_metrics['train_weighted_attention_smoothness'],places=6)
+                                   regularized_metrics['train_weighted_attention_smoothness']+
+                                   regularized_metrics['train_weighted_cross_class_orthogonality'],places=6)
             self.assertAlmostEqual(regularized_metrics['validation_objective'],regularized_metrics['validation_bce']+
                                    regularized_metrics['validation_weighted_orthogonality']+
-                                   regularized_metrics['validation_weighted_attention_smoothness'],places=6)
+                                   regularized_metrics['validation_weighted_attention_smoothness']+
+                                   regularized_metrics['validation_weighted_cross_class_orthogonality'],places=6)
             bigru_predicted = subprocess.run([sys.executable,'predict_clip_classifier.py',
                 '--run-dir',str(bigru_run),'--audio',str(root/'clip0.wav'),
                 '--attention-output',str(root/'speech-attention.npz')],

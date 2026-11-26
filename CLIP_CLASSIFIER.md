@@ -359,3 +359,21 @@ and original weight shapes are preserved, including for older saved models.
 Inference obtains K from the saved model; it is not an inference parameter.
 
 The graph in `diagrams/` depicts the default K=1 case.
+
+Cross-class query orthogonality
+-----------------------------
+
+Use `--cross-class-orthogonality-weight 1.0` on a new run to penalize
+the mean squared cosine between every pair of queries from different classes.
+Default 0 disables it. Queries are L2-normalized for this penalty regardless
+of `--normalize-queries`. It works with both query aggregation modes and with
+one or multiple queries per class. The existing `--orthogonality-weight`
+continues to control only within-class orthogonality. With `--speech-head mlp`,
+only the nine attention classes participate.
+
+The weighted penalty is added to the training objective and reported separately
+for training and validation in the console and history. Best-checkpoint selection
+and patience still use raw validation BCE. Configuration and checkpoints preserve
+the weight on resume; older runs default to zero. This is a soft constraint:
+cross-class orthogonality alone requires at least as many dimensions as classes;
+mutual orthogonality of all queries requires C*K dimensions.

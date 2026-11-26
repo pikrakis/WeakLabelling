@@ -85,7 +85,7 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
     """
     def __init__(self, classes, queries_per_class=1, query_aggregation='concat',
                  orthogonality_weight=0.0, normalize_queries=False,
-                 attention_smoothness_weight=0.0, **kwargs):
+                 attention_smoothness_weight=0.0, cross_class_orthogonality_weight=0.0, **kwargs):
         super().__init__(**kwargs)
         if not isinstance(queries_per_class, int) or queries_per_class < 1:
             raise ValueError('queries_per_class must be a positive integer')
@@ -97,6 +97,9 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
             raise ValueError('orthogonality_weight must be finite and nonnegative')
         self.query_aggregation = query_aggregation
         self.orthogonality_weight = orthogonality_weight
+        if not math.isfinite(cross_class_orthogonality_weight) or cross_class_orthogonality_weight < 0:
+            raise ValueError('cross_class_orthogonality_weight must be finite and nonnegative')
+        self.cross_class_orthogonality_weight = cross_class_orthogonality_weight
         self.normalize_queries = normalize_queries
         if not math.isfinite(attention_smoothness_weight) or attention_smoothness_weight < 0:
             raise ValueError('attention_smoothness_weight must be finite and nonnegative')
@@ -126,6 +129,20 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
         gram = tf.einsum('ckd,cjd->ckj', normalized, normalized)
         difference = gram - tf.eye(self.queries_per_class, dtype=gram.dtype)[None]
         return tf.reduce_sum(tf.square(difference)) / (self.queries_per_class * (self.queries_per_class - 1))
+
+    def cross_class_orthogonality_penalty(self):
+        """Mean squared cosine across all query pairs from distinct classes."""
+        if self.classes < 2:
+            return tf.zeros((), dtype=self.queries.dtype)
+        queries = tf.reshape(self.queries, [self.classes, self.queries_per_class, -1])
+        normalized = tf.math.l2_normalize(queries, axis=-1, epsilon=1e-12)
+        gram = tf.einsum('ckf,djf->cdkj', normalized, normalized)
+        mask = 1 - tf.eye(self.classes, dtype=gram.dtype)
+        return tf.reduce_sum(tf.square(gram) * mask[:, :, None, None]) / (
+            self.classes * (self.classes - 1) * self.queries_per_class ** 2)
+
+    def weighted_cross_class_penalty(self):
+        return self.cross_class_orthogonality_weight * self.cross_class_orthogonality_penalty()
 
     @staticmethod
     def smoothness_penalty(weights, valid):
@@ -170,6 +187,8 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
                                          self.queries_per_class * tf.shape(features)[-1]])
         if self.orthogonality_weight:
             self.add_loss(self.orthogonality_weight * self.orthogonality_penalty())
+        if self.cross_class_orthogonality_weight:
+            self.add_loss(self.weighted_cross_class_penalty())
         if self.attention_smoothness_weight:
             self.add_loss(self.attention_smoothness_weight * self.smoothness_penalty(weights, valid))
         logits = tf.einsum('bcd,cd->bc', pooled, self.classifiers) + self.bias
@@ -181,7 +200,8 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
         return dict(super().get_config(), classes=self.classes, queries_per_class=self.queries_per_class,
                     query_aggregation=self.query_aggregation, orthogonality_weight=self.orthogonality_weight,
                     normalize_queries=self.normalize_queries,
-                    attention_smoothness_weight=self.attention_smoothness_weight)
+                    attention_smoothness_weight=self.attention_smoothness_weight,
+                    cross_class_orthogonality_weight=self.cross_class_orthogonality_weight)
 
 
 @tf.keras.utils.register_keras_serializable(package='ClipClassifier')
@@ -223,7 +243,8 @@ def build_inspection_model(model):
 def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
                  feedforward=512, dropout=0.1, queries_per_class=1, encoder='transformer',
                  query_aggregation='concat', orthogonality_weight=0.0, normalize_queries=False,
-                 attention_smoothness_weight=0.0, speech_head='attention', speech_hidden_units=128):
+                 attention_smoothness_weight=0.0, speech_head='attention', speech_hidden_units=128,
+                 cross_class_orthogonality_weight=0.0):
     """Return classifier and an inspection model sharing all parameters."""
     if min(features, classes, dimension, layers) <= 0:
         raise ValueError('Model dimensions and layer count must be positive')
@@ -256,6 +277,7 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
     logits, weights = ClassAttentionPooling(attention_classes, queries_per_class=queries_per_class,
                                            query_aggregation=query_aggregation,
                                            orthogonality_weight=orthogonality_weight,
+                                           cross_class_orthogonality_weight=cross_class_orthogonality_weight,
                                            normalize_queries=normalize_queries,
                                            attention_smoothness_weight=attention_smoothness_weight,
                                            name='class_attention')([hidden, valid])

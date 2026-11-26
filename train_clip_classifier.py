@@ -88,6 +88,8 @@ def main():
                         help='L2-normalize each query before scoring encoder frames (default: disabled)')
     parser.add_argument('--orthogonality-weight', type=float, default=0.0,
                         help='Weight of within-class normalized-query orthogonality penalty (default: 0)')
+    parser.add_argument('--cross-class-orthogonality-weight', type=float, default=0.0,
+                        help='Mean squared cosine penalty between queries of different classes (default: 0)')
     parser.add_argument('--attention-smoothness-weight', type=float, default=0.0,
                         help='Weight of squared adjacent attention differences (default: 0, disabled)')
     parser.add_argument('--layers', type=int, default=2)
@@ -136,6 +138,8 @@ def main():
         parser.error('--speech-hidden-units must be a positive integer')
     if not math.isfinite(args.orthogonality_weight) or args.orthogonality_weight < 0:
         parser.error('--orthogonality-weight must be finite and nonnegative')
+    if not math.isfinite(args.cross_class_orthogonality_weight) or args.cross_class_orthogonality_weight < 0:
+        parser.error('--cross-class-orthogonality-weight must be finite and nonnegative')
     if not math.isfinite(args.attention_smoothness_weight) or args.attention_smoothness_weight < 0:
         parser.error('--attention-smoothness-weight must be finite and nonnegative')
     if args.orthogonality_weight > 0 and args.queries_per_class > args.dimension:
@@ -249,6 +253,7 @@ def main():
                                 queries_per_class=args.queries_per_class, encoder=args.encoder,
                                 query_aggregation=args.query_aggregation,
                                 orthogonality_weight=args.orthogonality_weight,
+                                cross_class_orthogonality_weight=args.cross_class_orthogonality_weight,
                                 normalize_queries=args.normalize_queries,
                                 attention_smoothness_weight=args.attention_smoothness_weight,
                                 speech_head=args.speech_head, speech_hidden_units=args.speech_hidden_units)
@@ -276,11 +281,12 @@ def main():
             bce = tf.reduce_mean(tf.reduce_sum(raw_terms, axis=-1))
             weighted_bce = tf.reduce_mean(tf.reduce_sum(weighted_terms, axis=-1))
             orthogonality, smoothness = head.weighted_penalties(weights, inputs['valid_frames'])
-            loss = weighted_bce + orthogonality + smoothness
+            cross_class = head.weighted_cross_class_penalty()
+            loss = weighted_bce + orthogonality + smoothness + cross_class
         gradients = tape.gradient(loss, model.trainable_variables)
         optimizer.apply_gradients(zip(gradients, model.trainable_variables))
         class_bce = tf.reduce_mean(raw_terms, axis=0)
-        return bce, class_bce, orthogonality, smoothness, weighted_bce, tf.reduce_mean(weighted_terms, axis=0)
+        return bce, class_bce, orthogonality, smoothness, weighted_bce, tf.reduce_mean(weighted_terms, axis=0), cross_class
 
     if args.patience is not None and bad_epochs >= args.patience:
         print('Saved patience counter has reached the limit; increase --patience to continue.', flush=True)
@@ -288,6 +294,7 @@ def main():
     for epoch in range(start_epoch, args.epochs):
         training_loss = 0.0
         training_weighted_loss = 0.0
+        training_cross_class = 0.0
         training_penalty = 0.0
         training_smoothness = 0.0
         training_class_loss = np.zeros(len(LABELS), dtype=np.float64)
@@ -295,9 +302,10 @@ def main():
         training_samples = 0
         training_positive_draws = np.zeros(len(LABELS), dtype=int)
         for inputs, targets in batches(train, cache, mean, std, args.batch_size, args.seed + epoch, sampler):
-            loss, class_loss, penalty, smoothness, weighted_loss, weighted_class_loss = train_step(inputs, targets)
+            loss, class_loss, penalty, smoothness, weighted_loss, weighted_class_loss, cross_class = train_step(inputs, targets)
             training_loss += float(loss) * len(targets)
             training_weighted_loss += float(weighted_loss) * len(targets)
+            training_cross_class += float(cross_class) * len(targets)
             training_penalty += float(penalty) * len(targets)
             training_smoothness += float(smoothness) * len(targets)
             training_class_loss += class_loss.numpy() * len(targets)
@@ -332,10 +340,14 @@ def main():
         metrics['validation_weighted_orthogonality'] = validation_orthogonality / len(validation)
         metrics['train_weighted_attention_smoothness'] = training_smoothness / training_samples
         metrics['validation_weighted_attention_smoothness'] = validation_smoothness / len(validation)
+        metrics['train_weighted_cross_class_orthogonality'] = training_cross_class / training_samples
+        metrics['validation_weighted_cross_class_orthogonality'] = float(head.weighted_cross_class_penalty())
         metrics['train_objective'] = (metrics['train_weighted_bce'] + metrics['train_weighted_orthogonality']
-                                      + metrics['train_weighted_attention_smoothness'])
+                                      + metrics['train_weighted_attention_smoothness']
+                                      + metrics['train_weighted_cross_class_orthogonality'])
         metrics['validation_objective'] = (metrics['validation_weighted_bce'] + metrics['validation_weighted_orthogonality']
-                                           + metrics['validation_weighted_attention_smoothness'])
+                                           + metrics['validation_weighted_attention_smoothness']
+                                           + metrics['validation_weighted_cross_class_orthogonality'])
         for i, label in enumerate(LABELS):
             metrics['classes'][label].update(train_bce=float(training_class_loss[i] / training_samples),
                                             train_weighted_bce=float(training_weighted_class_loss[i] / training_samples),
@@ -360,6 +372,8 @@ def main():
                   '(checkpoint selection still uses unweighted validation BCE)', flush=True)
         print(f'  Weighted orthogonality: train={metrics["train_weighted_orthogonality"]:.6e}, '
               f'validation={metrics["validation_weighted_orthogonality"]:.6e}', flush=True)
+        print(f'  Weighted cross-class orthogonality: train={metrics["train_weighted_cross_class_orthogonality"]:.6e}, '
+              f'validation={metrics["validation_weighted_cross_class_orthogonality"]:.6e}', flush=True)
         print(f'  Weighted attention smoothness: train={metrics["train_weighted_attention_smoothness"]:.6e}, '
               f'validation={metrics["validation_weighted_attention_smoothness"]:.6e}; '
               f'total train objective={metrics["train_objective"]:.4f}', flush=True)
