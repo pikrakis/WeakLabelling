@@ -446,3 +446,61 @@ export SED frame probabilities and contiguous thresholded intervals:
 
 Intervals are formed on the feature frame grid, clipped to audio duration,
 without median filtering or minimum-duration postprocessing.
+
+Optional masked feature prediction on unlabeled audio
+----------------------------------------------------
+
+Add an independent self-supervised task to either clip-only or clip+SED training:
+
+```bash
+--include-unlabeled \
+--unlabeled-audio-dir ../data/desed_2022_full/audio/train/unlabel_in_domain \
+--unlabeled-metadata ../data/desed_2022_full/metadata/train/unlabel_in_domain.tsv \
+--masked-feature-weight 1.0 \
+--mask-fraction 0.3 \
+--mask-span-frames 10 \
+--masked-hidden-units 128
+```
+
+The option is disabled by default. The unlabeled TSV needs only a filename
+column. Missing files are reported. Clips sharing a YouTube recording ID,
+basename, or resolved path with supervised training or validation are excluded.
+The frozen unlabeled manifest and exclusions are saved for resume.
+These clips never receive classification or SED targets.
+
+On each unlabeled pass, full feature frames are hidden in contiguous blocks.
+`--mask-span-frames` is the block length (10 frames = 0.24 seconds);
+boundaries and the final block may be shorter, and adjacent blocks can merge.
+`--mask-fraction` sets the requested fraction of valid frames, rounded to a
+frame count, with at least one masked and one visible frame whenever possible.
+Padding is never selected. Masks change by epoch and are reproducible from the
+run seed and filename. Masked values become zero in normalized feature space;
+the encoder still treats them as valid temporal positions.
+
+The encoder processes the corrupted input. A per-frame Dense(hidden, GELU) ->
+Dense(128, linear) head predicts the original normalized log-mel values.
+The target never enters the encoder. MSE averages over mel bins, then masked
+valid frames within each clip, then clips. `--masked-feature-weight` (default 1,
+finite and positive) scales this loss; `--masked-hidden-units` defaults to 128.
+No class weights or query penalties apply on these updates. Only the shared
+encoder and prediction head receive masked-feature gradients.
+There are no stochastic latents, event pseudo-labels, or teacher network.
+
+Clip, SED (if enabled), and masked-feature batches are processed round-robin,
+one batch from each non-exhausted pool per round. Every pool is exhausted once
+per epoch, except optional balanced clip sampling. Thus pool sizes affect the
+number of task updates as well as the explicit loss weights.
+
+Normalization includes all unique training audio across the enabled pools.
+Clip-frequency weights remain based on the clip pool alone.
+Validation MSE uses the existing held-out validation audio, with fixed masks
+across epochs (seed + 1,000,000,000); its labels are not used for this metric.
+It is reported separately from classification and SED metrics and added with
+its weight to the reported validation objective. Best checkpoint selection and
+patience still depend only on raw clip validation BCE.
+
+Both new MSE fields are saved in history/best metrics. Configuration, prediction
+head, optimizer, and frozen file lists survive the standard `--resume RUN`
+workflow. Older checkpoints continue to load with this task disabled.
+The clip and SED prediction commands use the shared encoder and their own heads;
+the masked-feature head is not run during those predictions.

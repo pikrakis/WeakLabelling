@@ -58,3 +58,12 @@ def frame_bce(targets, logits, valid):
     per_class = tf.math.divide_no_nan(tf.reduce_sum(raw * mask[..., None], axis=1),
                                      tf.reduce_sum(mask, axis=1)[:, None])
     return tf.reduce_mean(tf.reduce_sum(per_class, axis=-1)), tf.reduce_mean(per_class, axis=0)
+
+
+def masked_feature_mse(targets, predictions, masked, valid):
+    """Mean mel bins and masked valid frames per clip, then mean clips."""
+    selected = tf.cast(masked & valid, predictions.dtype)
+    squared = tf.reduce_mean(tf.square(tf.cast(targets, predictions.dtype) - predictions), axis=-1)
+    per_clip = tf.math.divide_no_nan(tf.reduce_sum(squared * selected, axis=1),
+                                    tf.reduce_sum(selected, axis=1))
+    return tf.reduce_mean(per_clip)

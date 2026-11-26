@@ -1,8 +1,9 @@
-"""Train clip classification with optional strongly supervised frame-level SED."""
+"""Train clip classification with optional frame-level SED and masked feature prediction."""
 import argparse
 import json
 import sys
 import math
+from itertools import zip_longest
 from collections import Counter
 from pathlib import Path
 
@@ -13,7 +14,9 @@ from clip_classifier.data import (FEATURE_CONFIG, LABELS, BalancedBatchSampler, 
                                   training_statistics, read_strong_manifest, sed_batches)
 from clip_classifier.model import build_inspection_model, build_models
 from clip_classifier.checkpoint import load_checkpoint, save_checkpoint
-from clip_classifier.losses import FrequencyWeightedBCE, frequency_weight_statistics, frame_bce
+from clip_classifier.losses import FrequencyWeightedBCE, frequency_weight_statistics, frame_bce, masked_feature_mse
+
+from clip_classifier.masked import read_unlabeled_manifest, masked_batches
 
 
 @tf.keras.utils.register_keras_serializable(package='ClipClassifier')
@@ -69,6 +72,18 @@ def main():
     parser.add_argument('--synthetic-task', choices=['clip', 'sed', 'both'], default='clip')
     parser.add_argument('--sed-loss-weight', type=float, default=1.0,
                         help='Weight of frame BCE: sum classes, mean valid frames per clip, mean clips')
+    parser.add_argument('--include-unlabeled', action='store_true',
+                        help='Train masked feature prediction on unlabeled audio')
+    parser.add_argument('--unlabeled-audio-dir', type=Path,
+                        default=dataset_root / 'audio/train/unlabel_in_domain')
+    parser.add_argument('--unlabeled-metadata', type=Path,
+                        default=dataset_root / 'metadata/train/unlabel_in_domain.tsv')
+    parser.add_argument('--masked-feature-weight', type=float, default=1.0)
+    parser.add_argument('--mask-fraction', type=float, default=0.3,
+                        help='Fraction of valid frames hidden (default: 0.3)')
+    parser.add_argument('--mask-span-frames', type=int, default=10,
+                        help='Contiguous masking block length in feature frames (default: 10 = 0.24 s)')
+    parser.add_argument('--masked-hidden-units', type=int, default=128)
     parser.add_argument('--epochs', type=int, default=50)
     parser.add_argument('--batch-size', type=int, default=20)
     parser.add_argument('--batch-sampling', choices=['balanced', 'shuffle'], default='shuffle',
@@ -124,7 +139,8 @@ def main():
             if key in saved_config:
                 value = saved_config[key]
                 if key in ('audio_dir', 'metadata', 'output_dir', 'validation_audio_dir', 'validation_metadata',
-                           'strong_real_audio_dir', 'strong_real_metadata', 'synthetic_audio_dir', 'synthetic_metadata'):
+                           'strong_real_audio_dir', 'strong_real_metadata', 'synthetic_audio_dir', 'synthetic_metadata',
+                           'unlabeled_audio_dir', 'unlabeled_metadata'):
                     value = Path(value) if value else None
                 setattr(args, key, value)
         args.output_dir = args.resume
@@ -160,6 +176,12 @@ def main():
         parser.error('output-dir must be empty or new; existing runs are never overwritten')
     if not math.isfinite(args.sed_loss_weight) or args.sed_loss_weight <= 0:
         parser.error('--sed-loss-weight must be finite and positive')
+    if not math.isfinite(args.masked_feature_weight) or args.masked_feature_weight <= 0:
+        parser.error('--masked-feature-weight must be finite and positive')
+    if not 0 < args.mask_fraction < 1:
+        parser.error('--mask-fraction must be strictly between 0 and 1')
+    if args.mask_span_frames < 1 or args.masked_hidden_units < 1:
+        parser.error('--mask-span-frames and --masked-hidden-units must be positive')
     sed_enabled = ((args.include_strong_real and args.strong_real_task != 'clip') or
                    (args.include_synthetic and args.synthetic_task != 'clip'))
     if sed_enabled and not args.validation_metadata:
@@ -169,11 +191,13 @@ def main():
     if args.resume:
         manifest = json.loads((args.output_dir / 'split_manifest.json').read_text())
         train, validation = manifest['train'], manifest['validation']
+        unlabeled_train = manifest.get('unlabeled_train', [])
+        unlabeled_report = manifest.get('unlabeled_report', {})
         sed_train = manifest.get('sed_train', [])
         sed_validation = manifest.get('sed_validation', [])
         additional_reports = manifest.get('additional_source_reports', {})
         missing, missing_validation = manifest['missing_training_source'], manifest['missing_validation_source']
-        absent = [r['path'] for r in train + validation + sed_train if not Path(r['path']).is_file()]
+        absent = [r['path'] for r in train + validation + sed_train + unlabeled_train if not Path(r['path']).is_file()]
         if absent:
             parser.error(f'Saved split audio is missing: {absent[0]}')
     else:
@@ -227,7 +251,17 @@ def main():
             sed_validation = [lookup[r['path']] for r in validation]
         except ValueError as error:
             parser.error(str(error))
-    normalization_train = list({r['path']: r for r in train + sed_train}.values())
+    if not args.resume:
+        unlabeled_train, unlabeled_report = [], {}
+        if args.include_unlabeled:
+            try:
+                unlabeled_train, unlabeled_report = read_unlabeled_manifest(
+                    args.unlabeled_metadata, args.unlabeled_audio_dir, train + sed_train + validation)
+                if not unlabeled_train:
+                    raise ValueError('No usable unlabeled clips after missing-file and overlap checks')
+            except (ValueError, OSError) as error:
+                parser.error(str(error))
+    normalization_train = list({r['path']: r for r in train + sed_train + unlabeled_train}.values())
     if not train or not validation:
         parser.error('Training and validation must both contain available audio')
     try:
@@ -245,15 +279,26 @@ def main():
     config['sed_training_source_counts'] = dict(Counter(r['source'] for r in sed_train))
     config['sed_loss_reduction'] = 'sum_classes_mean_valid_frames_per_clip_mean_clips'
     config['sed_class_weighting'] = 'none'
-    config['source_sampling'] = 'pooled_clip_sampling; alternating clip/SED batches until one pool ends, then remaining batches; no source-frequency weights'
+    config['unlabeled_training_clips'] = len(unlabeled_train)
+    config['masked_feature_loss'] = 'MSE: mean mel bins, mean masked valid frames per clip, mean clips'
+    config['masked_feature_validation'] = 'fixed masks on existing validation audio; never trained on'
+    config['mask_replacement'] = 'zero in normalized feature space'
+    config['source_sampling'] = 'round-robin clip/SED/masked-feature batches; exhaust each pool once (except optional balanced clip sampling)'
     config['class_weight_statistics'] = weight_statistics
     if not args.resume:
         (args.output_dir / 'config.json').write_text(json.dumps(config, indent=2))
         (args.output_dir / 'split_manifest.json').write_text(json.dumps(
-            dict(train=train, sed_train=sed_train, sed_validation=sed_validation, validation=validation, missing_training_source=missing,
+            dict(train=train, sed_train=sed_train, sed_validation=sed_validation,
+                 unlabeled_train=unlabeled_train, unlabeled_report=unlabeled_report, validation=validation, missing_training_source=missing,
                  missing_validation_source=missing_validation,
                  additional_source_reports=additional_reports), indent=2))
     print(f'Training sources: {config["training_source_counts"]}', flush=True)
+    if args.include_unlabeled:
+        print(f'Masked feature training: {len(unlabeled_train)} unlabeled clips; '
+              f'missing={len(unlabeled_report["missing"])}, '
+              f'excluded overlap={len(unlabeled_report["excluded_overlap"])}; '
+              f'mask fraction={args.mask_fraction:g}, span={args.mask_span_frames} frames, '
+              f'loss weight={args.masked_feature_weight:g}', flush=True)
     if sed_enabled:
         print(f'SED training sources: {config["sed_training_source_counts"]}; '
               f'loss weight={args.sed_loss_weight}; frame BCE is unweighted', flush=True)
@@ -302,7 +347,8 @@ def main():
                                 normalize_queries=args.normalize_queries,
                                 attention_smoothness_weight=args.attention_smoothness_weight,
                                 speech_head=args.speech_head, speech_hidden_units=args.speech_hidden_units,
-                                sed_head=sed_enabled)
+                                sed_head=sed_enabled, masked_feature_head=args.include_unlabeled,
+                                masked_hidden_units=args.masked_hidden_units)
         optimizer = tf.keras.optimizers.Adam(learning_rate=args.learning_rate, clipnorm=1.0)
         objective_loss = (FrequencyWeightedBCE(weight_statistics['positive_weights'], weight_statistics['negative_weights'])
                           if args.class_weighting == 'balanced' else batch_mean_bce)
@@ -335,7 +381,7 @@ def main():
         return bce, class_bce, orthogonality, smoothness, weighted_bce, tf.reduce_mean(weighted_terms, axis=0), cross_class
 
     if sed_enabled:
-        sed_view = tf.keras.Model(model.input, model.output[1])
+        sed_view = tf.keras.Model(model.input, model.get_layer('sed_logits').output)
 
     def sed_terms(inputs, targets, training=False):
         logits = sed_view(inputs, training=training)
@@ -350,6 +396,19 @@ def main():
         gradients = tape.gradient(loss, model.trainable_variables)
         optimizer.apply_gradients((g, v) for g, v in zip(gradients, model.trainable_variables) if g is not None)
         return bce, per_class
+
+    if args.include_unlabeled:
+        masked_view = tf.keras.Model(model.input, model.get_layer('masked_feature_prediction').output)
+
+    @tf.function(reduce_retracing=True)
+    def masked_step(inputs, original, masked):
+        with tf.GradientTape() as tape:
+            predicted = masked_view(inputs, training=True)
+            mse = masked_feature_mse(original, predicted, masked, inputs['valid_frames'])
+            loss = args.masked_feature_weight * mse
+        gradients = tape.gradient(loss, model.trainable_variables)
+        optimizer.apply_gradients((g, v) for g, v in zip(gradients, model.trainable_variables) if g is not None)
+        return mse
 
     if args.patience is not None and bad_epochs >= args.patience:
         print('Saved patience counter has reached the limit; increase --patience to continue.', flush=True)
@@ -366,29 +425,33 @@ def main():
         training_positive_draws = np.zeros(len(LABELS), dtype=int)
         sed_training_loss = 0.
         sed_training_class = np.zeros(len(LABELS))
-        sed_iterator = iter(sed_batches(sed_train, cache, mean, std, args.batch_size, args.seed + epoch)) if sed_enabled else iter(())
-        for inputs, targets in batches(train, cache, mean, std, args.batch_size, args.seed + epoch, sampler):
-            loss, class_loss, penalty, smoothness, weighted_loss, weighted_class_loss, cross_class = train_step(inputs, targets)
-            training_loss += float(loss) * len(targets)
-            training_weighted_loss += float(weighted_loss) * len(targets)
-            training_cross_class += float(cross_class) * len(targets)
-            training_penalty += float(penalty) * len(targets)
-            training_smoothness += float(smoothness) * len(targets)
-            training_class_loss += class_loss.numpy() * len(targets)
-            training_weighted_class_loss += weighted_class_loss.numpy() * len(targets)
-            training_samples += len(targets)
-            training_positive_draws += targets.sum(axis=0).astype(int)
-            sed_batch = next(sed_iterator, None)
+        masked_training_loss = 0.
+        clip_iterator = batches(train, cache, mean, std, args.batch_size, args.seed + epoch, sampler)
+        sed_iterator = sed_batches(sed_train, cache, mean, std, args.batch_size, args.seed + epoch) if sed_enabled else iter(())
+        masked_iterator = masked_batches(unlabeled_train, cache, mean, std, args.batch_size,
+            args.seed + epoch, args.mask_fraction, args.mask_span_frames) if args.include_unlabeled else iter(())
+        for clip_batch, sed_batch, masked_batch in zip_longest(clip_iterator, sed_iterator, masked_iterator):
+            if clip_batch is not None:
+                inputs, targets = clip_batch
+                loss, class_loss, penalty, smoothness, weighted_loss, weighted_class_loss, cross_class = train_step(inputs, targets)
+                training_loss += float(loss) * len(targets)
+                training_weighted_loss += float(weighted_loss) * len(targets)
+                training_cross_class += float(cross_class) * len(targets)
+                training_penalty += float(penalty) * len(targets)
+                training_smoothness += float(smoothness) * len(targets)
+                training_class_loss += class_loss.numpy() * len(targets)
+                training_weighted_class_loss += weighted_class_loss.numpy() * len(targets)
+                training_samples += len(targets)
+                training_positive_draws += targets.sum(axis=0).astype(int)
             if sed_batch is not None:
-                sed_inputs, frame_truth = sed_batch
-                sed_loss, sed_class = sed_step(sed_inputs, frame_truth)
-                sed_training_loss += float(sed_loss) * len(frame_truth)
-                sed_training_class += sed_class.numpy() * len(frame_truth)
-        if sed_enabled:
-            for inputs, frame_truth in sed_iterator:
+                inputs, frame_truth = sed_batch
                 sed_loss, sed_class = sed_step(inputs, frame_truth)
                 sed_training_loss += float(sed_loss) * len(frame_truth)
                 sed_training_class += sed_class.numpy() * len(frame_truth)
+            if masked_batch is not None:
+                inputs, original, masked = masked_batch
+                mse = masked_step(inputs, original, masked)
+                masked_training_loss += float(mse) * len(original)
         validation_loss, truth, predictions = 0.0, [], []
         validation_class_loss = np.zeros(len(LABELS), dtype=np.float64)
         validation_weighted_class_loss = np.zeros(len(LABELS), dtype=np.float64)
@@ -461,6 +524,19 @@ def main():
                 print(f'    SED {label}: train BCE={values["train_bce"]:.4f}, '
                       f'val BCE={values["validation_bce"]:.4f}, '
                       f'P/R/F1={values["precision"]:.3f}/{values["recall"]:.3f}/{values["f1"]:.3f}', flush=True)
+        if args.include_unlabeled:
+            masked_validation_loss = 0.
+            for inputs, original, masked in masked_batches(validation, cache, mean, std, args.batch_size,
+                    args.seed + 1000000000, args.mask_fraction, args.mask_span_frames):
+                predicted = masked_view(inputs, training=False)
+                mse = masked_feature_mse(original, predicted, masked, inputs['valid_frames'])
+                masked_validation_loss += float(mse) * len(original)
+            metrics['train_masked_feature_mse'] = masked_training_loss / len(unlabeled_train)
+            metrics['validation_masked_feature_mse'] = masked_validation_loss / len(validation)
+            metrics['train_objective'] += args.masked_feature_weight * metrics['train_masked_feature_mse']
+            metrics['validation_objective'] += args.masked_feature_weight * metrics['validation_masked_feature_mse']
+            print(f'  Masked feature MSE: train={metrics["train_masked_feature_mse"]:.6f}, '
+                  f'validation={metrics["validation_masked_feature_mse"]:.6f}', flush=True)
         for i, label in enumerate(LABELS):
             metrics['classes'][label].update(train_bce=float(training_class_loss[i] / training_samples),
                                             train_weighted_bce=float(training_weighted_class_loss[i] / training_samples),

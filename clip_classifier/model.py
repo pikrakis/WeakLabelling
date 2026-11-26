@@ -245,7 +245,7 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
                  feedforward=512, dropout=0.1, queries_per_class=1, encoder='transformer',
                  query_aggregation='concat', orthogonality_weight=0.0, normalize_queries=False,
                  attention_smoothness_weight=0.0, speech_head='attention', speech_hidden_units=128,
-                 cross_class_orthogonality_weight=0.0, sed_head=False):
+                 cross_class_orthogonality_weight=0.0, sed_head=False, masked_feature_head=False, masked_hidden_units=128):
     """Return classifier and an inspection model sharing all parameters."""
     if min(features, classes, dimension, layers) <= 0:
         raise ValueError('Model dimensions and layer count must be positive')
@@ -286,6 +286,15 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
         speech_logit = SpeechPoolingHead(speech_hidden_units, dropout, name='speech_head')([hidden, valid])
         logits = tf.keras.layers.Concatenate(axis=-1, name='class_logits')([speech_logit, logits])
     model_inputs = {'features': inputs, 'valid_frames': valid}
-    outputs = [logits, tf.keras.layers.Dense(classes, name='sed_logits')(hidden)] if sed_head else logits
+    outputs = [logits]
+    if sed_head:
+        outputs.append(tf.keras.layers.Dense(classes, name='sed_logits')(hidden))
+    if masked_feature_head:
+        if masked_hidden_units < 1:
+            raise ValueError('masked_hidden_units must be positive')
+        prediction = tf.keras.layers.Dense(masked_hidden_units, activation='gelu', name='masked_feature_hidden')(hidden)
+        outputs.append(tf.keras.layers.Dense(features, name='masked_feature_prediction')(prediction))
+    if len(outputs) == 1:
+        outputs = outputs[0]
     model = tf.keras.Model(model_inputs, outputs, name=f'{encoder}_clip_classifier')
     return model, build_inspection_model(model)
