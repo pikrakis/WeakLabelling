@@ -377,3 +377,72 @@ and patience still use raw validation BCE. Configuration and checkpoints preserv
 the weight on resume; older runs default to zero. This is a soft constraint:
 cross-class orthogonality alone requires at least as many dimensions as classes;
 mutual orthogonality of all queries requires C*K dimensions.
+
+Optional strongly supervised SED task
+------------------------------------
+
+Each included strongly annotated dataset independently accepts a task mode:
+
+- `--strong-real-task clip|sed|both`
+- `--synthetic-task clip|sed|both`
+
+The default is `clip`, preserving prior behavior. Inclusion still requires
+`--include-strong-real` or `--include-synthetic`. For example:
+
+```bash
+--include-strong-real --strong-real-task sed \
+--include-synthetic --synthetic-task sed \
+--sed-loss-weight 1.0
+```
+
+In `sed` mode the source does not enter the clip-classification pool.
+In `both` mode it supervises both heads. The shared encoder's final normalized
+frame features feed a Dense(10) linear head with weights shared across time.
+Every class, including Speech, has a frame logit, independently of the optional
+clip-level speech MLP. There is no temporal pooling or attention in the SED head.
+
+Targets use frame centers at t * 384 / 16000 seconds, with onset <= center <
+offset. Overlapping classes and multiple intervals are preserved. Events beyond
+the available audio simply have no target frames outside that audio.
+SED BCE sums over classes, averages valid frames within each clip, then averages
+clips; padded frames contribute neither loss nor metrics. `--sed-loss-weight`
+(default 1, finite and positive) scales this loss. SED BCE is unweighted;
+`--class-weighting` and `--batch-sampling` continue to apply only to clip training.
+
+One epoch processes the clip pool and the SED pool. Their batches alternate while
+both have batches left; the remaining batches of the longer pool then finish.
+SED sampling is shuffled, without oversampling. A `both` clip receives one
+update for each task. Each task updates its head and the shared encoder.
+Query penalties are applied on clip updates only. The reported total objective
+is the sum of task epoch means and query penalties; it is not an average over
+all optimizer steps. Relative pool sizes also affect the number of task updates.
+
+Normalization uses all unique training audio across both pools. Clip-frequency
+weights use only the clip pool. Validation recordings are excluded from both
+added training pools using YouTube recording IDs and paths. Duplicates are
+removed within each pool; a clip may intentionally be present in both pools.
+Source counts and temporal events are saved in the split manifest.
+
+SED requires explicit validation metadata containing onset/offset/event_label.
+It evaluates the existing validation clips for both tasks; strong training data
+is never added to validation. Console/history include raw SED train/validation
+BCE, per-class BCE, frame precision/recall/F1 and frame macro F1.
+These are frame metrics, not event-based DCASE metrics.
+`--threshold` controls both clip and frame validation decisions.
+Best model selection and patience still use raw **clip validation BCE**.
+
+Both heads, optimizer state, source assignments, and annotations are preserved
+for resume; use the existing `--resume RUN` interface. Task modes cannot be
+changed on resume. Older clip-only checkpoints remain supported.
+
+The existing clip predictor works with either checkpoint type. To additionally
+export SED frame probabilities and contiguous thresholded intervals:
+
+```bash
+.venv-clip/bin/python predict_clip_classifier.py \
+  --run-dir outputs/RUN --audio /absolute/path/clip.wav \
+  --threshold 0.5 --sed-output /absolute/path/sed.json
+```
+
+Intervals are formed on the feature frame grid, clipped to audio duration,
+without median filtering or minimum-duration postprocessing.

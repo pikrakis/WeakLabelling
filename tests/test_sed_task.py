@@ -1,0 +1,91 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+import numpy as np
+import soundfile as sf
+import tensorflow as tf
+from clip_classifier.data import frame_targets, LABELS, read_strong_manifest
+from clip_classifier.losses import frame_bce
+from clip_classifier.model import build_models
+
+class SedTests(unittest.TestCase):
+    def test_frame_alignment_and_overlap(self):
+        record = dict(events=[dict(onset=.024, offset=.072, label='Dog'),
+                              dict(onset=.048, offset=.096, label='Cat')])
+        targets = frame_targets(record, 5)
+        np.testing.assert_array_equal(targets[:, LABELS.index('Dog')], [0,1,1,0,0])
+        np.testing.assert_array_equal(targets[:, LABELS.index('Cat')], [0,0,1,1,0])
+
+    def test_loss_masks_padding_and_means_clips(self):
+        logits = tf.Variable(tf.zeros((2, 4, 10)))
+        valid = tf.constant([[True,False,False,False],[True,True,True,True]])
+        with tf.GradientTape() as tape:
+            loss, per_class = frame_bce(tf.zeros_like(logits), logits, valid)
+        gradient = tape.gradient(loss, logits).numpy()
+        self.assertAlmostEqual(float(loss), 10*np.log(2), places=5)
+        self.assertAlmostEqual(float(tf.reduce_sum(per_class)), float(loss), places=5)
+        self.assertTrue((gradient[0,1:] == 0).all())
+        self.assertAlmostEqual(gradient[0,0,0], 4*gradient[1,0,0])
+
+    def test_sed_updates_encoder_without_updating_clip_head(self):
+        for encoder in ['transformer', 'bigru']:
+            model, _ = build_models(dimension=8, heads=2, layers=1, dropout=0,
+                                    encoder=encoder, speech_head='mlp', sed_head=True)
+            inputs = dict(features=tf.ones((2, 4, 128)), valid_frames=tf.ones((2, 4), dtype=tf.bool))
+            with tf.GradientTape() as tape:
+                _, logits = model(inputs)
+                loss, _ = frame_bce(tf.zeros_like(logits), logits, inputs['valid_frames'])
+            gradients = tape.gradient(loss, model.trainable_variables)
+            by_id = {id(v): g for v, g in zip(model.trainable_variables, gradients)}
+            self.assertIsNotNone(by_id[id(model.get_layer('feature_projection').kernel)])
+            self.assertIsNotNone(by_id[id(model.get_layer('sed_logits').kernel)])
+            self.assertIsNone(by_id[id(model.get_layer('class_attention').queries)])
+
+    def test_multitask_train_resume_predict(self):
+        repository = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ['weak', 'real', 'synth', 'val']:
+                sf.write(root/f'{name}.wav', np.sin(np.arange(4000)*.1)*.1, 16000)
+            (root/'weak.tsv').write_text('filename\tevent_labels\nweak.wav\tSpeech\n')
+            for name, label in [('real','Dog'), ('synth','Cat'), ('val','Speech')]:
+                (root/f'{name}.tsv').write_text(
+                    f'filename\tonset\toffset\tevent_label\n{name}.wav\t.024\t.12\t{label}\n')
+            run = root/'run'
+            env = dict(os.environ, TF_NUM_INTRAOP_THREADS='1', TF_NUM_INTEROP_THREADS='1',
+                       NUMBA_CACHE_DIR='/private/tmp/weaklab-sed-numba')
+            command = [sys.executable, 'train_clip_classifier.py', '--audio-dir', str(root),
+                '--metadata', str(root/'weak.tsv'), '--validation-audio-dir', str(root),
+                '--validation-metadata', str(root/'val.tsv'), '--output-dir', str(run),
+                '--epochs','1','--batch-size','2','--dimension','8','--layers','1',
+                '--heads','2','--feedforward','16','--dropout','0',
+                '--include-strong-real','--strong-real-audio-dir',str(root),
+                '--strong-real-metadata',str(root/'real.tsv'),'--strong-real-task','sed',
+                '--include-synthetic','--synthetic-audio-dir',str(root),
+                '--synthetic-metadata',str(root/'synth.tsv'),'--synthetic-task','both',
+                '--sed-loss-weight','.3']
+            def execute(args):
+                result = subprocess.run(args, cwd=repository, env=env, capture_output=True, text=True, timeout=180)
+                self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+                return result
+            execute(command)
+            manifest = json.loads((run/'split_manifest.json').read_text())
+            self.assertEqual({r['source'] for r in manifest['train']}, {'weak','synthetic'})
+            self.assertEqual({r['source'] for r in manifest['sed_train']}, {'strong_real','synthetic'})
+            metrics = json.loads((run/'best_metrics.json').read_text())
+            self.assertGreater(metrics['train_sed_bce'], 0)
+            self.assertAlmostEqual(metrics['train_objective'],
+                metrics['train_bce']+.3*metrics['train_sed_bce'], places=5)
+            self.assertAlmostEqual(sum(v['validation_bce'] for v in metrics['sed_classes'].values()),
+                                   metrics['validation_sed_bce'], places=5)
+            for name in ['weak','real','synth','val']:
+                (root/f'{name}.tsv').write_text('changed')
+            execute([sys.executable,'train_clip_classifier.py','--resume',str(run),'--epochs','2'])
+            prediction = execute([sys.executable,'predict_clip_classifier.py','--run-dir',str(run),
+                                  '--audio',str(root/'val.wav'),'--sed-output',str(root/'sed.json')])
+            self.assertEqual(len(json.loads(prediction.stdout)['probabilities']),10)
+            self.assertEqual(len(json.loads((root/'sed.json').read_text())['frame_probabilities'][0]),10)

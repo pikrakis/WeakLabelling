@@ -236,7 +236,8 @@ class SpeechPoolingHead(tf.keras.layers.Layer):
 
 def build_inspection_model(model):
     """Keep ALL class logits, but expose only classes that actually use attention."""
-    return tf.keras.Model(model.input, [model.output, model.get_layer('class_attention').output[1]],
+    clip_output = model.output[0] if isinstance(model.output, list) else model.output
+    return tf.keras.Model(model.input, [clip_output, model.get_layer('class_attention').output[1]],
                           name='clip_attention_inspector')
 
 
@@ -244,7 +245,7 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
                  feedforward=512, dropout=0.1, queries_per_class=1, encoder='transformer',
                  query_aggregation='concat', orthogonality_weight=0.0, normalize_queries=False,
                  attention_smoothness_weight=0.0, speech_head='attention', speech_hidden_units=128,
-                 cross_class_orthogonality_weight=0.0):
+                 cross_class_orthogonality_weight=0.0, sed_head=False):
     """Return classifier and an inspection model sharing all parameters."""
     if min(features, classes, dimension, layers) <= 0:
         raise ValueError('Model dimensions and layer count must be positive')
@@ -285,5 +286,6 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
         speech_logit = SpeechPoolingHead(speech_hidden_units, dropout, name='speech_head')([hidden, valid])
         logits = tf.keras.layers.Concatenate(axis=-1, name='class_logits')([speech_logit, logits])
     model_inputs = {'features': inputs, 'valid_frames': valid}
-    model = tf.keras.Model(model_inputs, logits, name=f'{encoder}_clip_classifier')
+    outputs = [logits, tf.keras.layers.Dense(classes, name='sed_logits')(hidden)] if sed_head else logits
+    model = tf.keras.Model(model_inputs, outputs, name=f'{encoder}_clip_classifier')
     return model, build_inspection_model(model)

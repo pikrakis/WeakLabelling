@@ -212,3 +212,50 @@ def batches(records, cache_dir, mean, std, batch_size, seed=None, sampler=None):
             features[i, :len(sequence)] = sequence
             valid[i, :len(sequence)] = True
         yield {'features': features, 'valid_frames': valid}, np.asarray([r['target'] for r in selected], dtype=np.float32)
+
+
+def read_strong_manifest(metadata, audio_dir):
+    """Read temporal annotations without discarding timing; reject malformed events."""
+    records, missing = read_manifest(metadata, audio_dir)
+    events = {}
+    with Path(metadata).open() as source:
+        reader = csv.DictReader(source, delimiter='\t')
+        if not {'filename', 'onset', 'offset', 'event_label'}.issubset(reader.fieldnames or []):
+            raise ValueError('SED metadata requires filename, onset, offset, event_label')
+        for row in reader:
+            if not row.get('event_label'):
+                continue
+            onset, offset = float(row['onset']), float(row['offset'])
+            if not np.isfinite([onset, offset]).all() or onset < 0 or offset <= onset:
+                raise ValueError(f"Invalid temporal annotation: {row}")
+            events.setdefault(row['filename'], []).append(
+                dict(onset=onset, offset=offset, label=row['event_label']))
+    for record in records:
+        record['events'] = events.get(record['filename'], [])
+    return records, missing
+
+
+def frame_targets(record, length):
+    """Frame-center convention: onset <= t*hop/sample_rate < offset."""
+    times = np.arange(length) * FEATURE_CONFIG['hop_length'] / FEATURE_CONFIG['sample_rate']
+    target = np.zeros((length, len(LABELS)), dtype=np.float32)
+    for event in record['events']:
+        target[(times >= event['onset']) & (times < event['offset']),
+               LABELS.index(event['label'])] = 1.
+    return target
+
+
+def sed_batches(records, cache_dir, mean, std, batch_size, seed=None):
+    # Reuse the same order and feature-padding implementation as clip batches.
+    ordered = list(records)
+    if seed is not None:
+        indices = np.random.default_rng(seed).permutation(len(ordered))
+        ordered = [ordered[i] for i in indices]
+    for start in range(0, len(ordered), batch_size):
+        selected = ordered[start:start + batch_size]
+        inputs, _ = next(batches(selected, cache_dir, mean, std, batch_size))
+        targets = np.zeros((*inputs['valid_frames'].shape, len(LABELS)), dtype=np.float32)
+        for index, record in enumerate(selected):
+            length = int(inputs['valid_frames'][index].sum())
+            targets[index, :length] = frame_targets(record, length)
+        yield inputs, targets

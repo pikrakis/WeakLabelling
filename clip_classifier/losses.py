@@ -49,3 +49,12 @@ class FrequencyWeightedBCE(tf.keras.losses.Loss):
     def get_config(self):
         return dict(super().get_config(), positive_weights=self.positive_weights,
                     negative_weights=self.negative_weights)
+
+
+def frame_bce(targets, logits, valid):
+    """Sum classes; average valid frames per clip, then average clips."""
+    raw = tf.nn.sigmoid_cross_entropy_with_logits(labels=tf.cast(targets, logits.dtype), logits=logits)
+    mask = tf.cast(valid, raw.dtype)
+    per_class = tf.math.divide_no_nan(tf.reduce_sum(raw * mask[..., None], axis=1),
+                                     tf.reduce_sum(mask, axis=1)[:, None])
+    return tf.reduce_mean(tf.reduce_sum(per_class, axis=-1)), tf.reduce_mean(per_class, axis=0)

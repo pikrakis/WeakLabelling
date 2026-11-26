@@ -3,6 +3,7 @@ import argparse
 import json
 from pathlib import Path
 
+import librosa
 import numpy as np
 import tensorflow as tf
 
@@ -21,6 +22,7 @@ def main():
     parser.add_argument('--run-dir', type=Path, required=True)
     parser.add_argument('--audio', type=Path, required=True)
     parser.add_argument('--attention-output', type=Path)
+    parser.add_argument('--sed-output', type=Path, help='Save frame probabilities and thresholded event intervals as JSON')
     parser.add_argument('--threshold', type=float, default=0.5,
                         help='Class is present when its probability >= threshold (default: 0.5)')
     args = parser.parse_args()
@@ -37,6 +39,24 @@ def main():
     logits, attention = inspector(inputs, training=False)
     probabilities = tf.sigmoid(logits).numpy()[0]
     print(json.dumps(prediction_result(probabilities, args.threshold), indent=2))
+    if args.sed_output:
+        if not any(layer.name == 'sed_logits' for layer in model.layers):
+            parser.error('This checkpoint has no SED head')
+        frame_model = tf.keras.Model(model.input, model.get_layer('sed_logits').output)
+        frame_probabilities = tf.sigmoid(frame_model(inputs, training=False)).numpy()[0]
+        step = 384 / 16000
+        duration = librosa.get_duration(path=args.audio)
+        intervals = []
+        for index, label in enumerate(LABELS):
+            active = frame_probabilities[:, index] >= args.threshold
+            changes = np.diff(np.r_[False, active, False].astype(int))
+            for onset, offset in zip(np.flatnonzero(changes == 1), np.flatnonzero(changes == -1)):
+                start, end = float(onset * step), min(duration, float(offset * step))
+                if end > start:
+                    intervals.append(dict(event_label=label, onset=start, offset=end))
+        args.sed_output.write_text(json.dumps(dict(labels=LABELS, threshold=args.threshold,
+            frame_step_seconds=step, frame_probabilities=frame_probabilities.tolist(),
+            events=intervals), indent=2))
     if args.attention_output:
         attention_labels = LABELS[1:] if any(layer.name == 'speech_head' for layer in model.layers) else LABELS
         np.savez(args.attention_output, weights=attention.numpy()[0], labels=np.asarray(attention_labels),
