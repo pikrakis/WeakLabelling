@@ -70,6 +70,10 @@ def main():
                         default=dataset_root / 'dcase_synth/metadata/train/synthetic21_train/soundscapes.tsv')
     parser.add_argument('--strong-real-task', choices=['clip', 'sed', 'both'], default='clip')
     parser.add_argument('--synthetic-task', choices=['clip', 'sed', 'both'], default='clip')
+    parser.add_argument('--sed-head', choices=['linear', 'autoregressive'], default='linear',
+                        help='SED decoder; autoregressive uses teacher forcing only during training')
+    parser.add_argument('--sed-hidden-units', type=int, default=128,
+                        help='GRU units in autoregressive SED decoder (default: 128)')
     parser.add_argument('--sed-loss-weight', type=float, default=1.0,
                         help='Weight of frame BCE: sum classes, mean valid frames per clip, mean clips')
     parser.add_argument('--include-unlabeled', action='store_true',
@@ -184,6 +188,10 @@ def main():
         parser.error('--mask-span-frames and --masked-hidden-units must be positive')
     sed_enabled = ((args.include_strong_real and args.strong_real_task != 'clip') or
                    (args.include_synthetic and args.synthetic_task != 'clip'))
+    if args.sed_hidden_units < 1:
+        parser.error('--sed-hidden-units must be positive')
+    if args.sed_head == 'autoregressive' and not sed_enabled:
+        parser.error('--sed-head autoregressive requires an included dataset assigned to sed or both')
     if sed_enabled and not args.validation_metadata:
         parser.error('SED requires explicit validation metadata with onset/offset annotations')
     tf.keras.utils.set_random_seed(args.seed)
@@ -348,7 +356,8 @@ def main():
                                 attention_smoothness_weight=args.attention_smoothness_weight,
                                 speech_head=args.speech_head, speech_hidden_units=args.speech_hidden_units,
                                 sed_head=sed_enabled, masked_feature_head=args.include_unlabeled,
-                                masked_hidden_units=args.masked_hidden_units)
+                                masked_hidden_units=args.masked_hidden_units,
+                                sed_decoder=args.sed_head, sed_hidden_units=args.sed_hidden_units)
         optimizer = tf.keras.optimizers.Adam(learning_rate=args.learning_rate, clipnorm=1.0)
         objective_loss = (FrequencyWeightedBCE(weight_statistics['positive_weights'], weight_statistics['negative_weights'])
                           if args.class_weighting == 'balanced' else batch_mean_bce)
@@ -381,10 +390,17 @@ def main():
         return bce, class_bce, orthogonality, smoothness, weighted_bce, tf.reduce_mean(weighted_terms, axis=0), cross_class
 
     if sed_enabled:
-        sed_view = tf.keras.Model(model.input, model.get_layer('sed_logits').output)
+        sed_layer = model.get_layer('sed_logits')
+        sed_view = tf.keras.Model(model.input, sed_layer.output)
+        if args.sed_head == 'autoregressive':
+            sed_features_view = tf.keras.Model(model.input, sed_layer.input[0])
 
     def sed_terms(inputs, targets, training=False):
-        logits = sed_view(inputs, training=training)
+        if args.sed_head == 'autoregressive' and training:
+            features = sed_features_view(inputs, training=True)
+            logits = sed_layer.decode(features, inputs['valid_frames'], targets=targets, training=True)
+        else:
+            logits = sed_view(inputs, training=False)
         bce, per_class = frame_bce(targets, logits, inputs['valid_frames'])
         return bce, per_class, logits
 

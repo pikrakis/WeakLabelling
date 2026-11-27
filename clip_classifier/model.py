@@ -234,6 +234,56 @@ class SpeechPoolingHead(tf.keras.layers.Layer):
         return dict(super().get_config(), hidden_units=self.hidden_units, dropout=self.dropout_rate)
 
 
+
+@tf.keras.utils.register_keras_serializable(package='ClipClassifier')
+class AutoregressiveSED(tf.keras.layers.Layer):
+    """GRU decoder; teacher labels are accepted only by explicit decode calls."""
+    def __init__(self, classes=10, hidden_units=128, **kwargs):
+        super().__init__(**kwargs)
+        if classes < 1 or hidden_units < 1:
+            raise ValueError('classes and hidden_units must be positive')
+        self.classes = classes
+        self.hidden_units = hidden_units
+        self.cell = tf.keras.layers.GRUCell(hidden_units)
+        self.classifier = tf.keras.layers.Dense(classes)
+
+    def build(self, input_shape):
+        self.cell.build((None, input_shape[0][-1] + self.classes))
+        self.classifier.build((None, self.hidden_units))
+        super().build(input_shape)
+
+    def decode(self, features, valid, targets=None, training=False):
+        """Predict current labels from h_t and previous labels/probabilities."""
+        batch, steps = tf.shape(features)[0], tf.shape(features)[1]
+        state = tf.zeros((batch, self.hidden_units), dtype=features.dtype)
+        previous = tf.zeros((batch, self.classes), dtype=features.dtype)
+        teacher = (tf.concat([tf.zeros_like(targets[:, :1]), targets[:, :-1]], axis=1)
+                   if targets is not None else None)
+        outputs = tf.TensorArray(features.dtype, size=steps)
+
+        def body(t, state, previous, outputs):
+            feedback = tf.cast(teacher[:, t], features.dtype) if teacher is not None else previous
+            hidden, new_state = self.cell(tf.concat([features[:, t], feedback], axis=-1),
+                                          [state], training=training)
+            logits = self.classifier(hidden)
+            active = valid[:, t, None]
+            state = tf.where(active, new_state[0], state)
+            previous = tf.where(active, tf.sigmoid(logits), previous)
+            logits = tf.where(active, logits, tf.zeros_like(logits))
+            return t + 1, state, previous, outputs.write(t, logits)
+
+        _, _, _, outputs = tf.while_loop(lambda t, *_: t < steps, body,
+                                         (tf.constant(0), state, previous, outputs))
+        return tf.transpose(outputs.stack(), [1, 0, 2])
+
+    def call(self, inputs, training=False):
+        # Ordinary model calls, validation and inference are always free-running.
+        return self.decode(inputs[0], inputs[1], training=training)
+
+    def get_config(self):
+        return dict(super().get_config(), classes=self.classes, hidden_units=self.hidden_units)
+
+
 def build_inspection_model(model):
     """Keep ALL class logits, but expose only classes that actually use attention."""
     clip_output = model.output[0] if isinstance(model.output, list) else model.output
@@ -245,10 +295,15 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
                  feedforward=512, dropout=0.1, queries_per_class=1, encoder='transformer',
                  query_aggregation='concat', orthogonality_weight=0.0, normalize_queries=False,
                  attention_smoothness_weight=0.0, speech_head='attention', speech_hidden_units=128,
-                 cross_class_orthogonality_weight=0.0, sed_head=False, masked_feature_head=False, masked_hidden_units=128):
+                 cross_class_orthogonality_weight=0.0, sed_head=False, masked_feature_head=False, masked_hidden_units=128,
+                 sed_decoder='linear', sed_hidden_units=128):
     """Return classifier and an inspection model sharing all parameters."""
     if min(features, classes, dimension, layers) <= 0:
         raise ValueError('Model dimensions and layer count must be positive')
+    if sed_decoder not in ('linear', 'autoregressive'):
+        raise ValueError('sed_decoder must be linear or autoregressive')
+    if sed_hidden_units < 1:
+        raise ValueError('sed_hidden_units must be positive')
     if encoder not in ('transformer', 'bigru'):
         raise ValueError('encoder must be transformer or bigru')
     if speech_head not in ('attention', 'mlp'):
@@ -288,7 +343,10 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
     model_inputs = {'features': inputs, 'valid_frames': valid}
     outputs = [logits]
     if sed_head:
-        outputs.append(tf.keras.layers.Dense(classes, name='sed_logits')(hidden))
+        if sed_decoder == 'autoregressive':
+            outputs.append(AutoregressiveSED(classes, sed_hidden_units, name='sed_logits')([hidden, valid]))
+        else:
+            outputs.append(tf.keras.layers.Dense(classes, name='sed_logits')(hidden))
     if masked_feature_head:
         if masked_hidden_units < 1:
             raise ValueError('masked_hidden_units must be positive')

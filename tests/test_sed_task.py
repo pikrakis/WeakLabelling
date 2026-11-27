@@ -67,7 +67,7 @@ class SedTests(unittest.TestCase):
                 '--strong-real-metadata',str(root/'real.tsv'),'--strong-real-task','sed',
                 '--include-synthetic','--synthetic-audio-dir',str(root),
                 '--synthetic-metadata',str(root/'synth.tsv'),'--synthetic-task','both',
-                '--sed-loss-weight','.3']
+                '--sed-loss-weight','.3','--sed-head','autoregressive','--sed-hidden-units','8']
             def execute(args):
                 result = subprocess.run(args, cwd=repository, env=env, capture_output=True, text=True, timeout=180)
                 self.assertEqual(result.returncode, 0, result.stdout+result.stderr)

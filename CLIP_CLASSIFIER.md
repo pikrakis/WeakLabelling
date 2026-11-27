@@ -504,3 +504,44 @@ head, optimizer, and frozen file lists survive the standard `--resume RUN`
 workflow. Older checkpoints continue to load with this task disabled.
 The clip and SED prediction commands use the shared encoder and their own heads;
 the masked-feature head is not run during those predictions.
+
+Optional autoregressive SED decoder and teacher forcing
+------------------------------------------------------
+
+For any included source assigned to `sed` or `both`, select:
+
+```bash
+--sed-head autoregressive --sed-hidden-units 128
+```
+
+The default `--sed-head linear` preserves the original frame classifier.
+Autoregressive mode requires an enabled SED task; it does not apply to clip
+classification or masked feature prediction.
+
+The autoregressive head is a GRUCell followed by a linear Dense(10) classifier.
+Its input at frame t concatenates the shared encoder's normalized feature h_t
+and a 10-dimensional previous-label vector. The GRU has its own recurrent
+hidden state, initialized to zero per clip; `--sed-hidden-units` controls its
+size (default 128). The first previous-label vector is all zero.
+
+During supervised SED training, the previous-label vector is ground truth
+from frame t-1 (full teacher forcing). Current or future labels never enter
+the decoder's current prediction. During validation and prediction it receives
+sigmoid probabilities of its own preceding logits instead. Feedback is not
+thresholded. No ground-truth labels enter validation/inference decoding.
+Ordinary saved-model calls are always free-running, even if called with
+training=True; the training script explicitly invokes the teacher-forced path.
+
+The encoder remains bidirectional/contextual as before; autoregression is in
+the decoder and does not make this a streaming model. Both decoder state and
+feedback reset at every clip/batch call. Padding neither changes their state nor
+contributes loss/metrics. The existing frame BCE reduction, SED loss weight,
+class order, thresholding, and event export are unchanged. Training BCE is
+teacher-forced; validation BCE is free-running, so their conditioning differs.
+There is no scheduled sampling or partial teacher-forcing ratio.
+
+Configuration, decoder weights, and optimizer state are preserved in best/last
+checkpoints. Use a new output directory when choosing a different head; resume
+restores the saved choice and hidden size. Old linear checkpoints remain
+supported. Clip prediction and optional SED JSON export use the same commands
+as before; SED export automatically runs the selected decoder free-running.
