@@ -3,7 +3,6 @@ import argparse
 import json
 import sys
 import math
-from itertools import zip_longest
 from collections import Counter
 from pathlib import Path
 
@@ -17,6 +16,7 @@ from clip_classifier.checkpoint import load_checkpoint, save_checkpoint
 from clip_classifier.losses import FrequencyWeightedBCE, frequency_weight_statistics, frame_bce, masked_feature_mse
 
 from clip_classifier.masked import read_unlabeled_manifest, masked_batches
+from clip_classifier.task_sampling import PersistentTaskSampler, persistent_batches, task_rounds
 
 
 @tf.keras.utils.register_keras_serializable(package='ClipClassifier')
@@ -92,6 +92,8 @@ def main():
     parser.add_argument('--batch-size', type=int, default=20)
     parser.add_argument('--batch-sampling', choices=['balanced', 'shuffle'], default='shuffle',
                         help='Training sampling: shuffle (default) or exactly balanced class counts')
+    parser.add_argument('--task-sampling', choices=['exhaustive', 'balanced'], default='exhaustive',
+                        help='Exhaust each pool (default), or one update per enabled task per clip batch')
     parser.add_argument('--class-weighting', choices=['none', 'balanced'], default='none',
                         help='Optional training-frequency weights for positive/negative BCE terms')
     parser.add_argument('--learning-rate', type=float, default=1e-4)
@@ -291,7 +293,9 @@ def main():
     config['masked_feature_loss'] = 'MSE: mean mel bins, mean masked valid frames per clip, mean clips'
     config['masked_feature_validation'] = 'fixed masks on existing validation audio; never trained on'
     config['mask_replacement'] = 'zero in normalized feature space'
-    config['source_sampling'] = 'round-robin clip/SED/masked-feature batches; exhaust each pool once (except optional balanced clip sampling)'
+    config['source_sampling'] = ('equal task updates anchored to clip batches; persistent shuffled auxiliary pools'
+                                 if args.task_sampling == 'balanced' else
+                                 'round-robin clip/SED/masked-feature batches; exhaust each pool once (except optional balanced clip sampling)')
     config['class_weight_statistics'] = weight_statistics
     if not args.resume:
         (args.output_dir / 'config.json').write_text(json.dumps(config, indent=2))
@@ -364,9 +368,26 @@ def main():
         model.compile(optimizer=optimizer, loss=objective_loss)
         optimizer.build(model.trainable_variables)
         start_epoch, best, bad_epochs, history = 0, float('inf'), 0, []
+        state = {}
+    task_streams = {}
+    if args.task_sampling == 'balanced':
+        saved_streams = state.get('task_sampling_state', {})
+        for name, records, offset in [('sed', sed_train, 2000000000),
+                                      ('masked', unlabeled_train, 3000000000)]:
+            if not records:
+                continue
+            if args.resume and start_epoch > 0 and name not in saved_streams:
+                parser.error(f'Missing saved {name} task sampler state')
+            try:
+                task_streams[name] = PersistentTaskSampler(records, args.batch_size,
+                    args.seed + offset, saved_streams.get(name))
+            except ValueError as error:
+                parser.error(str(error))
+    if not args.resume:
         save_checkpoint(model, args.output_dir, dict(completed_epochs=0, best_validation_bce=best,
-                                                    bad_epochs=0, history=history,
-                                                    target_epochs=args.epochs, patience=args.patience))
+            bad_epochs=0, history=history, target_epochs=args.epochs, patience=args.patience,
+            task_sampling_state={name: stream.state_dict() for name, stream in task_streams.items()}))
+    print(f'Task sampling: {args.task_sampling}', flush=True)
     objective_loss = model.loss
     if isinstance(objective_loss, FrequencyWeightedBCE) != (args.class_weighting == 'balanced'):
         parser.error('Saved model BCE weighting does not match the run configuration')
@@ -441,13 +462,29 @@ def main():
         training_positive_draws = np.zeros(len(LABELS), dtype=int)
         sed_training_loss = 0.
         sed_training_class = np.zeros(len(LABELS))
+        task_updates = dict(clip=0, sed=0, masked=0)
+        sed_training_samples = masked_training_samples = 0
         masked_training_loss = 0.
         clip_iterator = batches(train, cache, mean, std, args.batch_size, args.seed + epoch, sampler)
-        sed_iterator = sed_batches(sed_train, cache, mean, std, args.batch_size, args.seed + epoch) if sed_enabled else iter(())
-        masked_iterator = masked_batches(unlabeled_train, cache, mean, std, args.batch_size,
-            args.seed + epoch, args.mask_fraction, args.mask_span_frames) if args.include_unlabeled else iter(())
-        for clip_batch, sed_batch, masked_batch in zip_longest(clip_iterator, sed_iterator, masked_iterator):
+        sed_iterator = masked_iterator = None
+        if args.task_sampling == 'balanced':
+            if sed_enabled:
+                sed_iterator = persistent_batches(sed_train, task_streams['sed'], lambda selected:
+                    next(sed_batches(selected, cache, mean, std, args.batch_size)))
+            if args.include_unlabeled:
+                masked_iterator = persistent_batches(unlabeled_train, task_streams['masked'], lambda selected:
+                    next(masked_batches(selected, cache, mean, std, args.batch_size,
+                        args.seed + epoch, args.mask_fraction, args.mask_span_frames, shuffle=False)))
+        else:
+            if sed_enabled:
+                sed_iterator = sed_batches(sed_train, cache, mean, std, args.batch_size, args.seed + epoch)
+            if args.include_unlabeled:
+                masked_iterator = masked_batches(unlabeled_train, cache, mean, std, args.batch_size,
+                    args.seed + epoch, args.mask_fraction, args.mask_span_frames)
+        for clip_batch, sed_batch, masked_batch in task_rounds(
+                clip_iterator, sed_iterator, masked_iterator, args.task_sampling):
             if clip_batch is not None:
+                task_updates['clip'] += 1
                 inputs, targets = clip_batch
                 loss, class_loss, penalty, smoothness, weighted_loss, weighted_class_loss, cross_class = train_step(inputs, targets)
                 training_loss += float(loss) * len(targets)
@@ -460,13 +497,17 @@ def main():
                 training_samples += len(targets)
                 training_positive_draws += targets.sum(axis=0).astype(int)
             if sed_batch is not None:
+                task_updates['sed'] += 1
                 inputs, frame_truth = sed_batch
                 sed_loss, sed_class = sed_step(inputs, frame_truth)
+                sed_training_samples += len(frame_truth)
                 sed_training_loss += float(sed_loss) * len(frame_truth)
                 sed_training_class += sed_class.numpy() * len(frame_truth)
             if masked_batch is not None:
+                task_updates['masked'] += 1
                 inputs, original, masked = masked_batch
                 mse = masked_step(inputs, original, masked)
+                masked_training_samples += len(original)
                 masked_training_loss += float(mse) * len(original)
         validation_loss, truth, predictions = 0.0, [], []
         validation_class_loss = np.zeros(len(LABELS), dtype=np.float64)
@@ -505,6 +546,10 @@ def main():
         metrics = clip_metrics(targets, probabilities, threshold=args.threshold)
         metrics.update(epoch=epoch + 1, train_bce=training_loss / training_samples,
                        validation_bce=validation_loss / len(validation), training_samples_drawn=training_samples)
+        metrics['task_updates'] = task_updates
+        metrics['task_samples_drawn'] = dict(clip=training_samples, sed=sed_training_samples,
+                                            masked=masked_training_samples)
+        print(f'  Task updates: {task_updates}; clips drawn: {metrics["task_samples_drawn"]}', flush=True)
         metrics['train_weighted_bce'] = training_weighted_loss / training_samples
         metrics['validation_weighted_bce'] = validation_weighted_loss / len(validation)
         metrics['train_weighted_orthogonality'] = training_penalty / training_samples
@@ -520,12 +565,12 @@ def main():
                                            + metrics['validation_weighted_attention_smoothness']
                                            + metrics['validation_weighted_cross_class_orthogonality'])
         if sed_enabled:
-            metrics['train_sed_bce'] = sed_training_loss / len(sed_train)
+            metrics['train_sed_bce'] = sed_training_loss / sed_training_samples
             metrics['validation_sed_bce'] = sed_validation_loss / len(sed_validation)
             metrics['train_objective'] += args.sed_loss_weight * metrics['train_sed_bce']
             metrics['validation_objective'] += args.sed_loss_weight * metrics['validation_sed_bce']
             metrics['sed_classes'] = {label: dict(
-                train_bce=float(sed_training_class[i] / len(sed_train)),
+                train_bce=float(sed_training_class[i] / sed_training_samples),
                 validation_bce=float(sed_validation_class[i] / len(sed_validation)),
                 tp=int(sed_tp[i]), fp=int(sed_fp[i]), fn=int(sed_fn[i]),
                 precision=float(sed_tp[i] / max(1, sed_tp[i] + sed_fp[i])),
@@ -547,7 +592,7 @@ def main():
                 predicted = masked_view(inputs, training=False)
                 mse = masked_feature_mse(original, predicted, masked, inputs['valid_frames'])
                 masked_validation_loss += float(mse) * len(original)
-            metrics['train_masked_feature_mse'] = masked_training_loss / len(unlabeled_train)
+            metrics['train_masked_feature_mse'] = masked_training_loss / masked_training_samples
             metrics['validation_masked_feature_mse'] = masked_validation_loss / len(validation)
             metrics['train_objective'] += args.masked_feature_weight * metrics['train_masked_feature_mse']
             metrics['validation_objective'] += args.masked_feature_weight * metrics['validation_masked_feature_mse']
@@ -606,7 +651,9 @@ def main():
         history.append(metrics)
         save_checkpoint(model, args.output_dir, dict(completed_epochs=epoch+1, best_validation_bce=best,
                                                     bad_epochs=bad_epochs, history=history,
-                                                    target_epochs=args.epochs, patience=args.patience))
+                                                    target_epochs=args.epochs, patience=args.patience,
+                                                    task_sampling_state={name: stream.state_dict()
+                                                        for name, stream in task_streams.items()}))
         print(f'  Best so far: epoch {metrics["best_epoch"]} | '
               f'validation BCE={metrics["best_validation_bce"]:.4f} | '
               f'macro F1={metrics["best_macro_f1"]:.4f}'

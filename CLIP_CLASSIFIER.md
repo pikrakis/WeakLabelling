@@ -545,3 +545,39 @@ checkpoints. Use a new output directory when choosing a different head; resume
 restores the saved choice and hidden size. Old linear checkpoints remain
 supported. Clip prediction and optional SED JSON export use the same commands
 as before; SED export automatically runs the selected decoder free-running.
+
+Balanced task update counts
+--------------------------
+
+`--task-sampling exhaustive` is the default and preserves the previous behavior:
+each task exhausts its available pool once per epoch (except optional balanced
+clip sampling), alternating updates while pools have batches left.
+
+Use `--task-sampling balanced` in a **new run** to anchor each epoch to the
+clip-classification iterator. Every clip batch gets exactly one SED batch and
+one masked-feature batch if those tasks are enabled. For example, 66 clip
+batches yield 66 updates per enabled task. With only clip training, this option
+makes no change. If additional sources are assigned to clip classification,
+they are part of this anchor pool too.
+
+Each auxiliary pool is shuffled independently, consumed without replacement,
+and retains its order and cursor across epochs. It reshuffles only after a
+complete pass. No clips are dropped: a pass's last batch may be smaller than
+`--batch-size`. A smaller auxiliary pool starts another shuffled pass as
+necessary to match the clip update count. Thus equal update counts do not
+necessarily imply equal numbers of sampled clips or equal gradient magnitudes.
+Loss weights still control gradient scale; the existing `--batch-sampling`
+option separately controls sampling within the clip task.
+
+Console/history report `task_updates` and `task_samples_drawn` for clip, SED,
+and masked-feature tasks. Training losses average the clips actually drawn
+that epoch, including partial auxiliary batches, rather than the whole pool.
+Validation still evaluates all available validation clips, and best checkpoint
+selection/patience remain based on raw clip validation BCE.
+
+Auxiliary permutations, cursors, pass counters and source fingerprints are
+stored inside the atomic `last.keras` checkpoint, including the epoch-zero
+snapshot. Resume restores them with model/optimizer state. As before, an
+interrupted partial epoch is replayed from the last completed checkpoint.
+Old runs resume with exhaustive sampling; the sampling mode cannot be changed
+via `--resume`.

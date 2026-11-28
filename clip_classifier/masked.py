@@ -57,8 +57,9 @@ def time_span_mask(length, fraction, span_frames, rng):
     return mask
 
 
-def masked_batches(records, cache_dir, mean, std, batch_size, seed, fraction, span_frames):
-    ordered = [records[i] for i in np.random.default_rng(seed).permutation(len(records))]
+def masked_batches(records, cache_dir, mean, std, batch_size, seed, fraction, span_frames, shuffle=True):
+    indices = np.random.default_rng(seed).permutation(len(records)) if shuffle else range(len(records))
+    ordered = [records[i] for i in indices]
     for start in range(0, len(ordered), batch_size):
         selected = ordered[start:start + batch_size]
         # The generic feature batcher expects clip targets; these placeholders
