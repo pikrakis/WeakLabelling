@@ -624,3 +624,58 @@ are not blindly imported because they lack audio-version signatures.
 Startup explicitly distinguishes reused normalization from computing statistics.
 Prediction accepts the same cache option and otherwise uses the run's saved
 cache path, falling back to the project default for older runs.
+
+Masked-only encoder pretraining
+------------------------------
+
+Use `--masked-only` for a separate pretraining stage. It needs only unlabeled
+audio and a filename TSV; `--audio-dir`, weak metadata, and supervised inclusion
+flags are not used. For example:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 .venv-clip/bin/python train_clip_classifier.py \
+  --masked-only \
+  --unlabeled-audio-dir ../data/desed_2022_full/audio/train/unlabel_in_domain \
+  --unlabeled-metadata ../data/desed_2022_full/metadata/train/unlabel_in_domain.tsv \
+  --encoder transformer --dimension 128 --heads 4 --layers 2 \
+  --mask-fraction 0.3 --mask-span-frames 10 --masked-hidden-units 128 \
+  --epochs 250 --patience 20 --batch-size 20 \
+  --output-dir outputs/masked-pretrain-001
+```
+
+The saved model contains only the encoder and masked-prediction MLP. There are
+no clip queries/classifiers, SED head, supervised losses, or query penalties.
+Every training clip is visited once per epoch. The shared feature/statistics
+cache remains in use.
+
+Without explicit validation arguments, `--validation-fraction` (default 0.2)
+holds out unlabeled recordings, grouped by YouTube ID so segments of one
+recording cannot enter both splits. Alternatively, supply
+`--validation-audio-dir` and `--validation-metadata`; only filenames are read,
+and overlapping training recordings are excluded. Normalization uses only
+pretraining training audio. Masks vary by training epoch and are fixed for
+validation. Best checkpoint selection and patience use **masked validation MSE**.
+
+Resume without repeating the mode or dataset arguments:
+
+```bash
+.venv-clip/bin/python train_clip_classifier.py \
+  --resume outputs/masked-pretrain-001 --epochs 300 --patience 25
+```
+
+To start supervised clip or multitask training afterward, add to a **new run**:
+
+```bash
+--pretrained-encoder outputs/masked-pretrain-001
+```
+
+This loads the best encoder checkpoint and its normalization. The optimizer and
+all task heads are initialized afresh; the encoder remains trainable. Encoder
+type, dimension, layers, dropout, and (for transformers) heads/feedforward size
+must match the pretraining configuration. An explicit best/last `.keras` path
+inside the pretraining run is also accepted. On supervised resume, the saved
+supervised checkpoint is used; the pretraining run is not reloaded.
+
+Pretraining training recordings are checked against supervised validation and
+overlap is rejected. A masked-only checkpoint cannot directly produce clip/SED
+predictions; initialize and train the supervised heads first.

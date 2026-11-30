@@ -31,6 +31,8 @@ def main():
     if not 0 <= args.threshold <= 1:
         parser.error('--threshold must be a finite value between 0 and 1')
     config = json.loads((args.run_dir / 'config.json').read_text())
+    if config.get('training_mode') == 'masked-only':
+        parser.error('Masked-only checkpoint has no classifiers; initialize a supervised run with --pretrained-encoder')
     if config['labels'] != LABELS:
         raise ValueError('Saved label order does not match this implementation')
     model = tf.keras.models.load_model(args.run_dir / 'best.keras', compile=False)

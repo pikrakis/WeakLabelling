@@ -48,6 +48,10 @@ def clip_metrics(targets, probabilities, threshold=0.5):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--masked-only', action='store_true',
+                        help='Pretrain only on masked unlabeled features; no clip/SED tasks')
+    parser.add_argument('--pretrained-encoder', type=Path,
+                        help='Initialize encoder and normalization from a masked-only pretraining run')
     parser.add_argument('--audio-dir', type=Path)
     parser.add_argument('--metadata', type=Path)
     parser.add_argument('--output-dir', type=Path)
@@ -127,6 +131,11 @@ def main():
     parser.add_argument('--threshold', type=float, default=0.5,
                         help='Probability threshold for validation F1 (default: 0.5)')
     args = parser.parse_args()
+    if args.masked_only or (args.resume and (args.resume / 'config.json').is_file() and
+            json.loads((args.resume / 'config.json').read_text()).get('training_mode') == 'masked-only'):
+        from clip_classifier.pretraining import run_masked_pretraining
+        run_masked_pretraining(args, parser)
+        return
     saved_config = None
     if args.resume:
         if not (args.resume / 'last.keras').is_file():
@@ -149,7 +158,7 @@ def main():
                 value = saved_config[key]
                 if key in ('audio_dir', 'metadata', 'output_dir', 'validation_audio_dir', 'validation_metadata',
                            'strong_real_audio_dir', 'strong_real_metadata', 'synthetic_audio_dir', 'synthetic_metadata',
-                           'unlabeled_audio_dir', 'unlabeled_metadata'):
+                           'unlabeled_audio_dir', 'unlabeled_metadata', 'pretrained_encoder'):
                     value = Path(value) if value else None
                 setattr(args, key, value)
         args.output_dir = args.resume
@@ -364,7 +373,20 @@ def main():
             output.write(json.dumps(dict(completed_epochs=start_epoch, target_epochs=args.epochs,
                                          patience=args.patience))+'\n')
     else:
-        mean, std = training_statistics(normalization_train, cache)
+        pretrained = None
+        if args.pretrained_encoder:
+            from clip_classifier.pretraining import load_pretrained_encoder
+            try:
+                pretrained, mean, std, source_checkpoint = load_pretrained_encoder(
+                    args.pretrained_encoder, args, validation)
+            except (ValueError, OSError) as error:
+                parser.error(str(error))
+            config['pretrained_encoder_checkpoint'] = source_checkpoint
+            config['normalization'] = 'pretrained encoder training audio statistics'
+            (args.output_dir / 'config.json').write_text(json.dumps(config, indent=2))
+            print(f'Initializing encoder from {source_checkpoint}; using its saved normalization.', flush=True)
+        else:
+            mean, std = training_statistics(normalization_train, cache)
         np.savez(args.output_dir / 'normalization.npz', mean=mean, std=std)
         model, _ = build_models(dimension=args.dimension, heads=args.heads, layers=args.layers,
                                 feedforward=args.feedforward, dropout=args.dropout,
@@ -378,6 +400,9 @@ def main():
                                 sed_head=sed_enabled, masked_feature_head=args.include_unlabeled,
                                 masked_hidden_units=args.masked_hidden_units,
                                 sed_decoder=args.sed_head, sed_hidden_units=args.sed_hidden_units)
+        if pretrained is not None:
+            from clip_classifier.pretraining import encoder_view
+            encoder_view(model).set_weights(pretrained.get_weights())
         optimizer = tf.keras.optimizers.Adam(learning_rate=args.learning_rate, clipnorm=1.0)
         objective_loss = (FrequencyWeightedBCE(weight_statistics['positive_weights'], weight_statistics['negative_weights'])
                           if args.class_weighting == 'balanced' else batch_mean_bce)

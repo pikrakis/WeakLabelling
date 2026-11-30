@@ -327,7 +327,7 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
     else:
         for index in range(layers):
             hidden = BiGRUBlock(dimension, dropout, name=f'bigru_{index}')([hidden, valid])
-    hidden = tf.keras.layers.LayerNormalization(epsilon=1e-6)(hidden)
+    hidden = tf.keras.layers.LayerNormalization(epsilon=1e-6, name='encoder_output')(hidden)
     # Label order in this project is Speech, then the nine other event classes.
     attention_classes = classes if speech_head == 'attention' else classes - 1
     logits, weights = ClassAttentionPooling(attention_classes, queries_per_class=queries_per_class,
