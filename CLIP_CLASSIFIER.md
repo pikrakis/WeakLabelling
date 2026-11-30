@@ -581,3 +581,46 @@ snapshot. Resume restores them with model/optimizer state. As before, an
 interrupted partial epoch is replayed from the last completed checkpoint.
 Old runs resume with exhaustive sampling; the sampling mode cannot be changed
 via `--resume`.
+
+Shared feature and normalization cache
+--------------------------------------
+
+New training runs and prediction now use `feature_cache/` at the project root,
+rather than a separate feature cache inside each output directory. This folder
+is already ignored by Git. To select another location:
+
+```bash
+--feature-cache-dir /absolute/path/to/shared-feature-cache
+```
+
+The resolved path is printed at startup and saved in the run configuration.
+It may also be overridden with `--resume`, because it changes storage rather
+than training settings. Resume retains the run's saved normalization values.
+
+At startup, caches in the current run, sibling runs, and the project's standard
+`outputs/*/feature_cache` folders are imported automatically. Originals remain
+in place. On the same filesystem, hard links reuse their existing data without
+duplicating feature storage. Across filesystems, files are copied, with a
+diagnostic explaining the additional disk use. Counts are printed during
+training. Existing destination files are not overwritten by the import.
+For an older run elsewhere, use its existing cache directly with the path
+option or place new runs beside it so automatic discovery finds it.
+
+Feature keys still include the absolute audio path, size, modification time,
+and preprocessing configuration. A changed file or configuration gets new
+features. Features are published atomically, so concurrent runs never see a
+partially written file. Invalid cached arrays are rebuilt.
+
+Normalization statistics are additionally cached in `feature_cache/statistics`,
+keyed by the unique training audio set (including enabled auxiliary pools),
+audio signatures, preprocessing, and normalization algorithm version.
+Changing targets alone does not change normalization. Changing the selected
+audio set or its files invalidates it. Validation audio is never included.
+Each run still saves its own small `normalization.npz` for portable inference.
+
+The first new-style run for an audio set computes its statistics by reading
+the cached features; later runs reuse them directly. Old normalization files
+are not blindly imported because they lack audio-version signatures.
+Startup explicitly distinguishes reused normalization from computing statistics.
+Prediction accepts the same cache option and otherwise uses the run's saved
+cache path, falling back to the project default for older runs.

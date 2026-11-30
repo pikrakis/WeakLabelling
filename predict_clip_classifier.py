@@ -8,6 +8,7 @@ import numpy as np
 import tensorflow as tf
 
 from clip_classifier.data import LABELS, extract_features
+from clip_classifier.cache import DEFAULT_FEATURE_CACHE, legacy_cache_directories, reuse_legacy_features
 from clip_classifier.model import (BiGRUBlock, ClassAttentionPooling, PositionEncoding,
                                    SpeechPoolingHead, TransformerBlock, build_inspection_model)
 
@@ -20,6 +21,7 @@ def prediction_result(probabilities, threshold):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run-dir', type=Path, required=True)
+    parser.add_argument('--feature-cache-dir', type=Path)
     parser.add_argument('--audio', type=Path, required=True)
     parser.add_argument('--attention-output', type=Path)
     parser.add_argument('--sed-output', type=Path, help='Save frame probabilities and thresholded event intervals as JSON')
@@ -33,7 +35,12 @@ def main():
         raise ValueError('Saved label order does not match this implementation')
     model = tf.keras.models.load_model(args.run_dir / 'best.keras', compile=False)
     stats = np.load(args.run_dir / 'normalization.npz', allow_pickle=False)
-    features = (extract_features(args.audio, args.run_dir / 'feature_cache') - stats['mean']) / stats['std']
+    cache = Path(args.feature_cache_dir or config.get('feature_cache_dir') or DEFAULT_FEATURE_CACHE).resolve()
+    legacy_directories = legacy_cache_directories(args.run_dir)
+    if config.get('feature_cache_dir'):
+        legacy_directories.append(Path(config['feature_cache_dir']))
+    reuse_legacy_features(cache, legacy_directories)
+    features = (extract_features(args.audio, cache) - stats['mean']) / stats['std']
     inputs = {'features': features[None], 'valid_frames': np.ones((1, len(features)), dtype=bool)}
     inspector = build_inspection_model(model)
     logits, attention = inspector(inputs, training=False)

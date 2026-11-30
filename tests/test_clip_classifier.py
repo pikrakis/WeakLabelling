@@ -132,16 +132,24 @@ class ClipClassifierTests(unittest.TestCase):
             self.assertEqual(sum(records[0]['target']), 2)
 
     def test_statistics_and_batch_masks_ignore_padding(self):
-        records = [dict(path='a', target=[0.] * 10), dict(path='b', target=[1.] * 10)]
-        features = {'a': np.ones((2, 128), np.float32), 'b': np.full((4, 128), 3, np.float32)}
-        with patch.object(data, 'extract_features', side_effect=lambda path, cache: features[path]):
-            mean, std = data.training_statistics(records, 'unused')
-            np.testing.assert_allclose(mean, 7 / 3)
-            np.testing.assert_allclose(std, np.sqrt(8 / 9), rtol=1e-6)
-            inputs, targets = next(data.batches(records, 'unused', mean, std, 2))
-            np.testing.assert_array_equal(inputs['valid_frames'], [[True, True, False, False], [True] * 4])
-            np.testing.assert_array_equal(inputs['features'][0, 2:], 0)
-            self.assertEqual(targets.shape, (2, 10))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = [root/'a', root/'b']
+            for path in paths:
+                path.touch()
+            records = [dict(path=str(paths[0]), target=[0.] * 10),
+                       dict(path=str(paths[1]), target=[1.] * 10)]
+            features = {str(paths[0]): np.ones((2, 128), np.float32),
+                        str(paths[1]): np.full((4, 128), 3, np.float32)}
+            with patch.object(data, 'extract_features', side_effect=lambda path, cache: features[path]):
+                mean, std = data.training_statistics(records, root/'cache')
+                np.testing.assert_allclose(mean, 7 / 3)
+                np.testing.assert_allclose(std, np.sqrt(8 / 9), rtol=1e-6)
+                inputs, targets = next(data.batches(records, root/'cache', mean, std, 2))
+                np.testing.assert_array_equal(inputs['valid_frames'], [[True, True, False, False], [True] * 4])
+                np.testing.assert_array_equal(inputs['features'][0, 2:], 0)
+                self.assertEqual(targets.shape, (2, 10))
+
 
 
 if __name__ == '__main__':

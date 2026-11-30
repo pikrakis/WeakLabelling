@@ -13,6 +13,7 @@ from clip_classifier.data import (FEATURE_CONFIG, LABELS, BalancedBatchSampler, 
                                   training_statistics, read_strong_manifest, sed_batches)
 from clip_classifier.model import build_inspection_model, build_models
 from clip_classifier.checkpoint import load_checkpoint, save_checkpoint
+from clip_classifier.cache import DEFAULT_FEATURE_CACHE, legacy_cache_directories, reuse_legacy_features
 from clip_classifier.losses import FrequencyWeightedBCE, frequency_weight_statistics, frame_bce, masked_feature_mse
 
 from clip_classifier.masked import read_unlabeled_manifest, masked_batches
@@ -50,6 +51,8 @@ def main():
     parser.add_argument('--audio-dir', type=Path)
     parser.add_argument('--metadata', type=Path)
     parser.add_argument('--output-dir', type=Path)
+    parser.add_argument('--feature-cache-dir', type=Path,
+                        help='Shared feature cache (default: project/feature_cache); may be overridden on resume')
     parser.add_argument('--resume', type=Path, help='Resume this run from its last completed epoch checkpoint')
     parser.add_argument('--patience', type=int, help='Stop after N epochs without lower validation BCE; default: disabled')
     parser.add_argument('--validation-audio-dir', type=Path)
@@ -133,10 +136,10 @@ def main():
         if (saved_config.get('loss_reduction') != 'sum_over_classes_mean_over_batch'
                 or saved_config.get('features') != FEATURE_CONFIG or saved_config.get('labels') != LABELS):
             parser.error('Saved objective, preprocessing, or label order does not match this implementation')
-        allowed = {'resume', 'epochs', 'patience'}
+        allowed = {'resume', 'epochs', 'patience', 'feature_cache_dir'}
         for token in sys.argv[1:]:
             if token.startswith('--') and token.split('=')[0][2:].replace('-', '_') not in allowed:
-                parser.error('With --resume, only --epochs and --patience may be supplied; other settings '
+                parser.error('With --resume, only --epochs and --patience, plus --feature-cache-dir, may be supplied; other settings '
                              'come from the saved configuration')
         supplied = {token.split('=')[0] for token in sys.argv[1:]}
         for key in vars(args):
@@ -156,6 +159,8 @@ def main():
             args.patience = saved_config.get('patience')
     elif not all((args.audio_dir, args.metadata, args.output_dir)):
         parser.error('--audio-dir, --metadata, and --output-dir are required for a new run')
+    args.feature_cache_dir = Path(args.feature_cache_dir or
+        (saved_config or {}).get('feature_cache_dir') or DEFAULT_FEATURE_CACHE).resolve()
     if args.patience is not None and args.patience < 1:
         parser.error('--patience must be a positive integer')
     if args.queries_per_class < 1:
@@ -331,7 +336,18 @@ def main():
         if np.any(support == 0):
             print(f'WARNING: {name} has classes without positive examples; see saved metrics.', flush=True)
     print(f'Missing source audio excluded: {len(missing) + len(missing_validation)}', flush=True)
-    cache = args.output_dir / 'feature_cache'
+    cache = args.feature_cache_dir
+    previous_cache = (saved_config or {}).get('feature_cache_dir')
+    if args.resume and saved_config.get('feature_cache_dir') != str(cache):
+        saved_config['feature_cache_dir'] = str(cache)
+        (args.output_dir / 'config.json').write_text(json.dumps(saved_config, indent=2))
+    print(f'Shared feature cache: {cache}', flush=True)
+    legacy_directories = legacy_cache_directories(args.output_dir)
+    if previous_cache:
+        legacy_directories.append(Path(previous_cache))
+    imported = reuse_legacy_features(cache, legacy_directories)
+    print(f'Legacy feature cache reuse: {imported["linked"]} hard-linked (no duplicate feature data), '
+          f'{imported["copied"]} copied across filesystems; originals retained.', flush=True)
     if args.resume:
         statistics = np.load(args.output_dir / 'normalization.npz', allow_pickle=False)
         mean, std = statistics['mean'], statistics['std']

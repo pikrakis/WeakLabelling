@@ -3,12 +3,15 @@ import csv
 import hashlib
 import json
 import re
+import sys
+import zipfile
 from pathlib import Path
 
 import librosa
 import numpy as np
 
 from event_detector.hparams import labels as LABELS
+from .cache import atomic_save
 
 FEATURE_CONFIG = dict(sample_rate=16000, n_fft=2048, hop_length=384, n_mels=128,
                       feature_type='power_mel_db', remove_dc=True)
@@ -86,14 +89,28 @@ def add_training_sources(train, validation, sources):
     return merged, validation, reports
 
 
+def feature_signature(path):
+    path = Path(path)
+    return dict(config=FEATURE_CONFIG, path=str(path.resolve()),
+                size=path.stat().st_size, mtime=path.stat().st_mtime_ns)
+
+
+def feature_key(path):
+    return hashlib.sha256(json.dumps(feature_signature(path), sort_keys=True).encode()).hexdigest()
+
+
 def extract_features(path, cache_dir):
     path = Path(path)
-    signature = dict(config=FEATURE_CONFIG, path=str(path.resolve()),
-                     size=path.stat().st_size, mtime=path.stat().st_mtime_ns)
-    key = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
+    key = feature_key(path)
     cached = Path(cache_dir) / f'{key}.npy'
     if cached.exists():
-        return np.load(cached, allow_pickle=False)
+        try:
+            features = np.load(cached, allow_pickle=False)
+            if features.ndim == 2 and features.shape[1] == 128 and len(features):
+                return features
+        except (ValueError, EOFError, OSError):
+            pass
+        print(f'Rebuilding invalid cached features: {cached}', file=sys.stderr, flush=True)
     audio, _ = librosa.load(path, sr=FEATURE_CONFIG['sample_rate'], mono=True)
     if not len(audio) or not np.isfinite(audio).all():
         raise ValueError(f'Empty or nonfinite audio: {path}')
@@ -103,12 +120,26 @@ def extract_features(path, cache_dir):
     features = librosa.power_to_db(mel, ref=1.0, top_db=None).T.astype(np.float32)
     if not np.isfinite(features).all():
         raise ValueError(f'Nonfinite features: {path}')
-    cached.parent.mkdir(parents=True, exist_ok=True)
-    np.save(cached, features)
+    atomic_save(cached, features=features)
     return features
 
 
 def training_statistics(records, cache_dir):
+    records = sorted({str(Path(r['path']).resolve()): r for r in records}.values(), key=lambda r: str(Path(r['path']).resolve()))
+    signature = dict(version=1, audio=[feature_signature(r['path']) for r in records])
+    key = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
+    statistics_path = Path(cache_dir) / 'statistics' / f'{key}.npz'
+    if statistics_path.exists():
+        try:
+            with np.load(statistics_path, allow_pickle=False) as statistics:
+                mean, std = statistics['mean'], statistics['std']
+            if (mean.shape == std.shape == (128,) and np.isfinite(mean).all()
+                    and np.isfinite(std).all() and (std > 0).all()):
+                print(f'Reusing training normalization: {statistics_path}', flush=True)
+                return mean, std
+        except (ValueError, KeyError, EOFError, OSError, zipfile.BadZipFile):
+            pass
+    print('Computing training normalization; cached features are reused, only missing/changed features are extracted.', flush=True)
     count = 0
     mean = np.zeros(128, dtype=np.float64)
     m2 = np.zeros(128, dtype=np.float64)
@@ -121,10 +152,13 @@ def training_statistics(records, cache_dir):
         mean += delta * frames / combined
         count = combined
         if index % 100 == 0:
-            print(f'Training features: {index}/{len(records)}', flush=True)
+            print(f'Training statistics: {index}/{len(records)}', flush=True)
     if not count:
         raise ValueError('No training frames')
-    return mean.astype(np.float32), np.maximum(np.sqrt(m2 / count), 1e-5).astype(np.float32)
+    mean = mean.astype(np.float32)
+    std = np.maximum(np.sqrt(m2 / count), 1e-5).astype(np.float32)
+    atomic_save(statistics_path, mean=mean, std=std)
+    return mean, std
 
 
 class BalancedBatchSampler:
