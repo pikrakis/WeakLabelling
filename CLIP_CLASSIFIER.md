@@ -684,9 +684,10 @@ Attention context source
 ------------------------
 
 `--context-source encoder` (default) sums encoder features using temporal
-attention weights. `--context-source input` instead sums the normalized
-log-mel vectors entering the encoder. Scores and attention weights are still
-computed from the encoder outputs and learned queries.
+attention weights. `--context-source input` instead averages the input mel
+powers, converts the average back to dB, and applies the saved per-bin
+normalization. Scores and attention weights are still computed from encoder
+outputs and learned queries. It does not average logarithmic feature values.
 
 This works with `concat` (one context per query, then concatenate) and `sum`
 (sum query scores before one temporal softmax and one context per class).
@@ -700,3 +701,27 @@ unchanged. Masked-only pretraining rejects this supervised-only option.
 Choose the source for a new run; checkpoints/config preserve it on resume,
 and older runs default to encoder context. Encoder transfer from masked
 pretraining supports either context source. Attention exports record the source.
+
+
+Linear-power input pooling correction
+-------------------------------------
+
+For normalized input x[t,f] = (dB[t,f] - mean[f]) / std[f], the new input
+context is (10*log10(sum_t alpha[t]*10**(dB[t,f]/10)) - mean[f]) / std[f].
+The powers are those represented by the cached log-mel features (including
+the existing power-to-dB floor).
+
+The implementation uses an equivalent log-sum-exp expression, so it avoids
+explicit exponentiation of large dB values. The pooling reduction uses float64
+to avoid magnifying round-off in bins with very small standard deviations, then
+returns the model's usual dtype. The per-bin mean cancels
+algebraically; the standard deviation is embedded in the saved attention layer.
+This is differentiable through the values and the encoder-derived attention.
+Padding is excluded exactly. Both sum and concat query aggregation are supported.
+
+New runs with `--context-source input` use this correction automatically.
+Encoder contexts, SED, masked-feature prediction, and separate speech MLP
+pooling are unchanged. Existing input-context checkpoints preserve their old
+log-average behavior when loaded/resumed and print a legacy-pooling message.
+Start a new run to use corrected pooling; pretrained encoders remain usable.
+Attention exports record the pooling convention.

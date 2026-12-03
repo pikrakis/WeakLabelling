@@ -85,12 +85,18 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
     """
     def __init__(self, classes, queries_per_class=1, query_aggregation='concat',
                  orthogonality_weight=0.0, normalize_queries=False,
-                 attention_smoothness_weight=0.0, cross_class_orthogonality_weight=0.0, context_source='encoder', **kwargs):
+                 attention_smoothness_weight=0.0, cross_class_orthogonality_weight=0.0, context_source='encoder', input_context_pooling='log_average', input_std=None, **kwargs):
         super().__init__(**kwargs)
         if not isinstance(queries_per_class, int) or queries_per_class < 1:
             raise ValueError('queries_per_class must be a positive integer')
         if context_source not in ('encoder', 'input'):
             raise ValueError('context_source must be encoder or input')
+        if input_context_pooling not in ('log_average', 'linear_power'):
+            raise ValueError('input_context_pooling must be log_average or linear_power')
+        self.input_context_pooling = input_context_pooling
+        self.input_std = None if input_std is None else [float(x) for x in input_std]
+        if self.input_std is not None and any(not math.isfinite(x) or x <= 0 for x in self.input_std):
+            raise ValueError('input_std must contain finite positive values')
         self.context_source = context_source
         self.classes = classes
         self.queries_per_class = queries_per_class
@@ -116,6 +122,8 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
                        (self.classes, self.queries_per_class, dimension))
         self.queries = self.add_weight(name='queries', shape=query_shape, initializer='glorot_uniform')
         value_dimension = input_shape[2][-1] if self.context_source == 'input' else dimension
+        if self.context_source == 'input' and self.input_std is not None and len(self.input_std) != value_dimension:
+            raise ValueError('input_std must match the input feature dimension')
         width = self.queries_per_class * value_dimension if self.query_aggregation == 'concat' else value_dimension
         self.classifiers = self.add_weight(name='classifiers', shape=(self.classes, width), initializer='glorot_uniform')
         self.bias = self.add_weight(name='bias', shape=(self.classes,), initializer='zeros')
@@ -168,6 +176,29 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
                       if self.attention_smoothness_weight else zero)
         return orthogonality, smoothness
 
+    def power_context(self, scores, values):
+        """Normalized log of weighted arithmetic mean power, via logsumexp.
+
+        x = (10 log10(P) - mean)/std. The frequency-wise mean cancels
+        when converting pooled power back to the same normalized log scale.
+        """
+        output_dtype = values.dtype
+        # Small per-bin std values amplify round-off after the final division.
+        # Keep the power/log reduction in float64; return the model's usual dtype.
+        values = tf.cast(values, tf.float64)
+        scores = tf.cast(scores, tf.float64)
+        scale = tf.constant(math.log(10.) / 10., dtype=tf.float64)
+        std = tf.ones_like(values[0, 0]) if self.input_std is None else tf.constant(self.input_std, tf.float64)
+        log_power = values * std * scale
+        log_weights = tf.nn.log_softmax(scores, axis=1)
+        if self.query_aggregation == 'sum':
+            terms = log_weights[..., None] + log_power[:, :, None, :]
+        else:
+            terms = log_weights[..., None] + log_power[:, :, None, None, :]
+        normalizer = tf.reduce_logsumexp(log_weights, axis=1)[..., None]
+        pooled = (tf.reduce_logsumexp(terms, axis=1) - normalizer) / (std * scale)
+        return tf.cast(pooled, output_dtype)
+
     def call(self, inputs):
         features, valid = inputs[:2]
         values = inputs[2] if self.context_source == 'input' else features
@@ -183,13 +214,17 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
         if self.query_aggregation == 'sum':
             # Sum raw dot-product scores BEFORE masking and temporal softmax.
             scores = tf.reduce_sum(scores, axis=-1)
-            scores = tf.where(valid[..., None], scores, tf.cast(-1e9, scores.dtype))
+            scores = tf.where(valid[..., None], scores, tf.cast(float('-inf'), scores.dtype))
             weights = tf.nn.softmax(scores, axis=1)
-            pooled = tf.einsum('btc,btd->bcd', weights, values)
+            pooled = (self.power_context(scores, values)
+                      if self.context_source == 'input' and self.input_context_pooling == 'linear_power'
+                      else tf.einsum('btc,btd->bcd', weights, values))
         else:
-            scores = tf.where(valid[..., None, None], scores, tf.cast(-1e9, scores.dtype))
+            scores = tf.where(valid[..., None, None], scores, tf.cast(float('-inf'), scores.dtype))
             weights = tf.nn.softmax(scores, axis=1)
-            pooled = tf.einsum('btck,btd->bckd', weights, values)
+            pooled = (self.power_context(scores, values)
+                      if self.context_source == 'input' and self.input_context_pooling == 'linear_power'
+                      else tf.einsum('btck,btd->bckd', weights, values))
             pooled = tf.reshape(pooled, [tf.shape(features)[0], self.classes,
                                          self.queries_per_class * tf.shape(values)[-1]])
         if self.orthogonality_weight:
@@ -209,7 +244,8 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
                     normalize_queries=self.normalize_queries,
                     attention_smoothness_weight=self.attention_smoothness_weight,
                     cross_class_orthogonality_weight=self.cross_class_orthogonality_weight,
-                    context_source=self.context_source)
+                    context_source=self.context_source,
+                    input_context_pooling=self.input_context_pooling, input_std=self.input_std)
 
 
 @tf.keras.utils.register_keras_serializable(package='ClipClassifier')
@@ -304,8 +340,13 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
                  query_aggregation='concat', orthogonality_weight=0.0, normalize_queries=False,
                  attention_smoothness_weight=0.0, speech_head='attention', speech_hidden_units=128,
                  cross_class_orthogonality_weight=0.0, sed_head=False, masked_feature_head=False, masked_hidden_units=128,
-                 sed_decoder='linear', sed_hidden_units=128, context_source='encoder'):
-    """Return classifier and an inspection model sharing all parameters."""
+                 sed_decoder='linear', sed_hidden_units=128, context_source='encoder',
+                 input_context_pooling='linear_power', input_std=None):
+    """Return classifier and an inspection model sharing all parameters.
+
+    For input contexts, input_std must match the per-bin standard deviations
+    used to normalize the supplied features (None means unit deviations).
+    """
     if min(features, classes, dimension, layers) <= 0:
         raise ValueError('Model dimensions and layer count must be positive')
     if sed_decoder not in ('linear', 'autoregressive'):
@@ -345,6 +386,7 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
                                            normalize_queries=normalize_queries,
                                            attention_smoothness_weight=attention_smoothness_weight,
                                            context_source=context_source,
+                                           input_context_pooling=input_context_pooling, input_std=input_std,
                                            name='class_attention')(
                                                [hidden, valid, inputs] if context_source == 'input' else [hidden, valid])
     if speech_head == 'mlp':

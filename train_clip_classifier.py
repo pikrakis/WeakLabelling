@@ -313,6 +313,8 @@ def main():
                                  if args.task_sampling == 'balanced' else
                                  'round-robin clip/SED/masked-feature batches; exhaust each pool once (except optional balanced clip sampling)')
     config['class_weight_statistics'] = weight_statistics
+    if not args.resume and args.context_source == 'input':
+        config['input_context_pooling'] = 'linear_power'
     if not args.resume:
         (args.output_dir / 'config.json').write_text(json.dumps(config, indent=2))
         (args.output_dir / 'split_manifest.json').write_text(json.dumps(
@@ -393,7 +395,7 @@ def main():
         model, _ = build_models(dimension=args.dimension, heads=args.heads, layers=args.layers,
                                 feedforward=args.feedforward, dropout=args.dropout,
                                 queries_per_class=args.queries_per_class, encoder=args.encoder,
-                                query_aggregation=args.query_aggregation, context_source=args.context_source,
+                                query_aggregation=args.query_aggregation, context_source=args.context_source, input_std=std.tolist(),
                                 orthogonality_weight=args.orthogonality_weight,
                                 cross_class_orthogonality_weight=args.cross_class_orthogonality_weight,
                                 normalize_queries=args.normalize_queries,
@@ -435,6 +437,10 @@ def main():
     if isinstance(objective_loss, FrequencyWeightedBCE) != (args.class_weighting == 'balanced'):
         parser.error('Saved model BCE weighting does not match the run configuration')
     head = model.get_layer('class_attention')
+    if head.context_source == 'input':
+        print(f'Input context pooling: {head.input_context_pooling}', flush=True)
+        if head.input_context_pooling == 'log_average':
+            print('Legacy checkpoint: retaining log-space averaging. Start a new run for linear-power pooling.', flush=True)
     training_view = build_inspection_model(model)
 
     @tf.function(reduce_retracing=True)
