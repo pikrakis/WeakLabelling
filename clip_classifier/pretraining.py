@@ -79,7 +79,7 @@ def run_masked_pretraining(args, parser):
                       '--query-aggregation', '--normalize-queries', '--speech-hidden-units',
                       '--strong-real-task', '--synthetic-task', '--strong-real-audio-dir',
                       '--strong-real-metadata', '--synthetic-audio-dir', '--synthetic-metadata',
-                      '--threshold'}
+                      '--threshold', '--context-source'}
         if supplied & irrelevant:
             parser.error('Masked-only mode does not use these supervised options: ' +
                          ', '.join(sorted(supplied & irrelevant)))

@@ -37,7 +37,7 @@ class TrainingSmokeTest(unittest.TestCase):
                        '--batch-size', '10', '--dimension', '16', '--heads', '2', '--layers', '1',
                        '--validation-audio-dir', str(root), '--validation-metadata', str(validation_metadata),
                        '--feedforward', '32', '--dropout', '0', '--threshold', '0.7',
-                       '--queries-per-class', '3', '--cross-class-orthogonality-weight', '0.4']
+                       '--queries-per-class', '3', '--cross-class-orthogonality-weight', '0.4', '--context-source', 'input']
             trained = subprocess.run(command, cwd=repository, env=env, capture_output=True, text=True, timeout=180)
             self.assertEqual(trained.returncode, 0, trained.stdout + trained.stderr)
             self.assertTrue((run / 'best.keras').exists())

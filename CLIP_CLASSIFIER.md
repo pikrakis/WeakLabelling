@@ -679,3 +679,24 @@ supervised checkpoint is used; the pretraining run is not reloaded.
 Pretraining training recordings are checked against supervised validation and
 overlap is rejected. A masked-only checkpoint cannot directly produce clip/SED
 predictions; initialize and train the supervised heads first.
+
+Attention context source
+------------------------
+
+`--context-source encoder` (default) sums encoder features using temporal
+attention weights. `--context-source input` instead sums the normalized
+log-mel vectors entering the encoder. Scores and attention weights are still
+computed from the encoder outputs and learned queries.
+
+This works with `concat` (one context per query, then concatenate) and `sum`
+(sum query scores before one temporal softmax and one context per class).
+The classifier width follows the value dimension: 128 input mel bins instead
+of the encoder dimension, multiplied by queries-per-class in concat mode.
+Gradients still reach the encoder through attention scores.
+
+The option applies only to the clip attention heads. A separate speech MLP,
+if enabled, still pools encoder features. SED and masked-prediction heads are
+unchanged. Masked-only pretraining rejects this supervised-only option.
+Choose the source for a new run; checkpoints/config preserve it on resume,
+and older runs default to encoder context. Encoder transfer from masked
+pretraining supports either context source. Attention exports record the source.

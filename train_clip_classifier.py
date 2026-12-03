@@ -116,6 +116,8 @@ def main():
                         help='Learned pooling vectors per class, concatenated before classification (default: 1)')
     parser.add_argument('--query-aggregation', choices=['concat', 'sum'], default='concat',
                         help='Concatenate pooled summaries, or sum scores before one temporal softmax')
+    parser.add_argument('--context-source', choices=['encoder', 'input'], default='encoder',
+                        help='Attention-weighted context values: encoder features (default) or normalized input')
     parser.add_argument('--normalize-queries', action='store_true',
                         help='L2-normalize each query before scoring encoder frames (default: disabled)')
     parser.add_argument('--orthogonality-weight', type=float, default=0.0,
@@ -391,7 +393,7 @@ def main():
         model, _ = build_models(dimension=args.dimension, heads=args.heads, layers=args.layers,
                                 feedforward=args.feedforward, dropout=args.dropout,
                                 queries_per_class=args.queries_per_class, encoder=args.encoder,
-                                query_aggregation=args.query_aggregation,
+                                query_aggregation=args.query_aggregation, context_source=args.context_source,
                                 orthogonality_weight=args.orthogonality_weight,
                                 cross_class_orthogonality_weight=args.cross_class_orthogonality_weight,
                                 normalize_queries=args.normalize_queries,

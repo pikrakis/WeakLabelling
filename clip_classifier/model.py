@@ -85,10 +85,13 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
     """
     def __init__(self, classes, queries_per_class=1, query_aggregation='concat',
                  orthogonality_weight=0.0, normalize_queries=False,
-                 attention_smoothness_weight=0.0, cross_class_orthogonality_weight=0.0, **kwargs):
+                 attention_smoothness_weight=0.0, cross_class_orthogonality_weight=0.0, context_source='encoder', **kwargs):
         super().__init__(**kwargs)
         if not isinstance(queries_per_class, int) or queries_per_class < 1:
             raise ValueError('queries_per_class must be a positive integer')
+        if context_source not in ('encoder', 'input'):
+            raise ValueError('context_source must be encoder or input')
+        self.context_source = context_source
         self.classes = classes
         self.queries_per_class = queries_per_class
         if query_aggregation not in ('concat', 'sum'):
@@ -112,7 +115,8 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
         query_shape = ((self.classes, dimension) if self.queries_per_class == 1 else
                        (self.classes, self.queries_per_class, dimension))
         self.queries = self.add_weight(name='queries', shape=query_shape, initializer='glorot_uniform')
-        width = self.queries_per_class * dimension if self.query_aggregation == 'concat' else dimension
+        value_dimension = input_shape[2][-1] if self.context_source == 'input' else dimension
+        width = self.queries_per_class * value_dimension if self.query_aggregation == 'concat' else value_dimension
         self.classifiers = self.add_weight(name='classifiers', shape=(self.classes, width), initializer='glorot_uniform')
         self.bias = self.add_weight(name='bias', shape=(self.classes,), initializer='zeros')
         super().build(input_shape)
@@ -165,7 +169,10 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
         return orthogonality, smoothness
 
     def call(self, inputs):
-        features, valid = inputs
+        features, valid = inputs[:2]
+        values = inputs[2] if self.context_source == 'input' else features
+        tf.debugging.assert_equal(tf.shape(features)[:2], tf.shape(values)[:2],
+                                  message='Scores and context values need matching batch/time axes')
         tf.debugging.assert_equal(tf.reduce_all(tf.reduce_any(valid, axis=1)), True,
                                   message='Each clip must have at least one valid frame')
         queries = self.queries[:, None, :] if self.queries_per_class == 1 else self.queries
@@ -178,13 +185,13 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
             scores = tf.reduce_sum(scores, axis=-1)
             scores = tf.where(valid[..., None], scores, tf.cast(-1e9, scores.dtype))
             weights = tf.nn.softmax(scores, axis=1)
-            pooled = tf.einsum('btc,btd->bcd', weights, features)
+            pooled = tf.einsum('btc,btd->bcd', weights, values)
         else:
             scores = tf.where(valid[..., None, None], scores, tf.cast(-1e9, scores.dtype))
             weights = tf.nn.softmax(scores, axis=1)
-            pooled = tf.einsum('btck,btd->bckd', weights, features)
+            pooled = tf.einsum('btck,btd->bckd', weights, values)
             pooled = tf.reshape(pooled, [tf.shape(features)[0], self.classes,
-                                         self.queries_per_class * tf.shape(features)[-1]])
+                                         self.queries_per_class * tf.shape(values)[-1]])
         if self.orthogonality_weight:
             self.add_loss(self.orthogonality_weight * self.orthogonality_penalty())
         if self.cross_class_orthogonality_weight:
@@ -201,7 +208,8 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
                     query_aggregation=self.query_aggregation, orthogonality_weight=self.orthogonality_weight,
                     normalize_queries=self.normalize_queries,
                     attention_smoothness_weight=self.attention_smoothness_weight,
-                    cross_class_orthogonality_weight=self.cross_class_orthogonality_weight)
+                    cross_class_orthogonality_weight=self.cross_class_orthogonality_weight,
+                    context_source=self.context_source)
 
 
 @tf.keras.utils.register_keras_serializable(package='ClipClassifier')
@@ -296,7 +304,7 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
                  query_aggregation='concat', orthogonality_weight=0.0, normalize_queries=False,
                  attention_smoothness_weight=0.0, speech_head='attention', speech_hidden_units=128,
                  cross_class_orthogonality_weight=0.0, sed_head=False, masked_feature_head=False, masked_hidden_units=128,
-                 sed_decoder='linear', sed_hidden_units=128):
+                 sed_decoder='linear', sed_hidden_units=128, context_source='encoder'):
     """Return classifier and an inspection model sharing all parameters."""
     if min(features, classes, dimension, layers) <= 0:
         raise ValueError('Model dimensions and layer count must be positive')
@@ -336,7 +344,9 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
                                            cross_class_orthogonality_weight=cross_class_orthogonality_weight,
                                            normalize_queries=normalize_queries,
                                            attention_smoothness_weight=attention_smoothness_weight,
-                                           name='class_attention')([hidden, valid])
+                                           context_source=context_source,
+                                           name='class_attention')(
+                                               [hidden, valid, inputs] if context_source == 'input' else [hidden, valid])
     if speech_head == 'mlp':
         speech_logit = SpeechPoolingHead(speech_hidden_units, dropout, name='speech_head')([hidden, valid])
         logits = tf.keras.layers.Concatenate(axis=-1, name='class_logits')([speech_logit, logits])

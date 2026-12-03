@@ -72,6 +72,7 @@ def main():
                  queries_per_class=model.get_layer('class_attention').queries_per_class,
                  query_aggregation=model.get_layer('class_attention').query_aggregation,
                  normalize_queries=model.get_layer('class_attention').normalize_queries,
+                 context_source=model.get_layer('class_attention').context_source,
                  frame_step_seconds=384 / 16000)
 
 
