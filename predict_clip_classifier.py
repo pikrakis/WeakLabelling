@@ -71,10 +71,12 @@ def main():
         head = model.get_layer('class_attention')
         dictionary = {}
         if head.query_aggregation == 'dictionary':
-            coefficients = head.dictionary_coefficients().numpy()
+            head_inputs = tf.keras.Model(model.input, head.input)(inputs, training=False)
+            coefficients = head.dictionary_coefficients(head_inputs[0], head_inputs[1]).numpy()[0]
             dictionary = dict(query_atoms=head.queries.numpy(), class_query_weights=coefficients,
                               selected_query_indices=np.argsort(-coefficients, axis=-1)[:, :head.queries_per_class],
-                              query_dictionary_size=head.query_dictionary_size)
+                              query_dictionary_size=head.query_dictionary_size,
+                              dictionary_selection=head.dictionary_selection)
         np.savez(args.attention_output, weights=attention.numpy()[0], labels=np.asarray(attention_labels),
                  **dictionary,
                  queries_per_class=model.get_layer('class_attention').queries_per_class,

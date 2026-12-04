@@ -57,12 +57,15 @@ Append these options to a new clip-classifier training run:
 --query-aggregation dictionary --query-dictionary-size 64 --queries-per-class 4
 ```
 
-This learns a shared pool of M=64 query atoms and a class-by-atom selection score
-matrix. Each atom independently attends over valid encoder frames and extracts
-an audio-dependent context. Each class selects exactly K=4 distinct atoms and
-combines their contexts using positive coefficients summing to one. The support
-and coefficients are learned per class and shared across recordings; atoms may
-be reused by different classes. The classifier receives one context vector per
+This learns a shared pool of M=64 query atoms and a recording-dependent selector.
+Each atom independently attends over valid encoder frames and extracts an
+encoder context z_m. A shared projection and class embeddings score these contexts:
+`S[b,c,m] = bias[c,m] + e[c] dot tanh(z[b,m] R + beta) / sqrt(D)`.
+The selector always uses encoder contexts, including when final contexts use
+input mel power. For every recording, each class selects exactly K=4 distinct
+atoms and combines their responses with positive coefficients summing to one.
+Support and coefficients can change between recordings; atoms remain shared
+across recordings and classes. The classifier receives one context vector per
 class, rather than a concatenation. Selection occurs after each atom's temporal
 softmax, not by combining query vectors or scores before temporal attention.
 
@@ -71,7 +74,8 @@ passes use hard top-K selection with softmax over selected scores. Backpropagati
 uses a dense-softmax straight-through surrogate for the selection scores so that
 unselected candidates can learn and K=1 selection receives gradients. This is a
 biased gradient estimator, not differentiation through the discrete top-K support.
-Only selected atoms receive context gradients on a particular step. K must be
+Selected atoms receive direct context gradients; other atoms can also learn
+through their encoder contexts' effect on the selection surrogate. K must be
 between 1 and M. There is no reconstruction loss or speedup objective.
 
 Both encoders, auxiliary heads, query normalization, temporal smoothness,
@@ -80,7 +84,9 @@ Speech MLP, only the other nine classes have dictionary coefficient rows.
 The existing within-class and cross-class orthogonality options are rejected in
 dictionary mode because their class-specific-query interpretation does not apply
 to a shared pool. Existing concat/sum modes and legacy checkpoints retain their
-behavior. Dictionary mode requires a new run.
+behavior. Old dictionary checkpoints without a selection-version field retain
+their static selector and print a legacy message. Start a new dictionary run
+to use dynamic selection; the command-line options above are unchanged.
 
 For `--context-source input`, new runs combine the selected atoms' temporal
 attention maps, average linear mel power under that combined map, then convert
@@ -93,7 +99,9 @@ backward calculation). Legacy log-average checkpoints retain their convention.
 
 Prediction's `--attention-output` exports effective class temporal weights with
 shape [T,C], plus `query_atoms` [M,D], `class_query_weights` [C,M],
-`selected_query_indices` [C,K], and `query_dictionary_size`. The effective maps
+`selected_query_indices` [C,K], `query_dictionary_size`, and `dictionary_selection`.
+The coefficients and indices describe the particular recording being predicted.
+In a batched head call coefficients have shape [B,C,M]. The effective maps
 are coefficient-weighted atom attention maps and define the class power pooling
 in input mode. Learned dictionary
 parameters are stored in Keras checkpoints; hyperparameters are saved in the run

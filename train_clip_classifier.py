@@ -115,7 +115,7 @@ def main():
     parser.add_argument('--queries-per-class', type=int, default=1,
                         help='Pooling vectors per class; exact selected atom count in dictionary mode (default: 1)')
     parser.add_argument('--query-aggregation', choices=['concat', 'sum', 'dictionary'], default='concat',
-                        help='Concatenate contexts, sum scores, or sparsely mix shared query contexts')
+                        help='Concatenate contexts, sum scores, or select shared queries per recording/class')
     parser.add_argument('--query-dictionary-size', type=int, default=0,
                         help='Shared learned query pool size M; required for dictionary aggregation')
     parser.add_argument('--context-source', choices=['encoder', 'input'], default='encoder',
@@ -322,6 +322,8 @@ def main():
                                  if args.task_sampling == 'balanced' else
                                  'round-robin clip/SED/masked-feature batches; exhaust each pool once (except optional balanced clip sampling)')
     config['class_weight_statistics'] = weight_statistics
+    if not args.resume and args.query_aggregation == 'dictionary':
+        config['dictionary_selection'] = 'dynamic'
     if not args.resume and args.context_source == 'input':
         config['input_context_pooling'] = 'linear_power'
     if not args.resume:
@@ -447,6 +449,10 @@ def main():
     if isinstance(objective_loss, FrequencyWeightedBCE) != (args.class_weighting == 'balanced'):
         parser.error('Saved model BCE weighting does not match the run configuration')
     head = model.get_layer('class_attention')
+    if head.query_aggregation == 'dictionary':
+        print(f'Dictionary selection: {head.dictionary_selection}', flush=True)
+        if head.dictionary_selection == 'static':
+            print('Legacy checkpoint retains recording-independent selection. Start a new run for dynamic selection.', flush=True)
     if head.context_source == 'input':
         print(f'Input context pooling: {head.input_context_pooling}', flush=True)
         if head.input_context_pooling == 'log_average':

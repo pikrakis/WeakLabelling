@@ -85,7 +85,7 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
     """
     def __init__(self, classes, queries_per_class=1, query_aggregation='concat',
                  orthogonality_weight=0.0, normalize_queries=False,
-                 attention_smoothness_weight=0.0, cross_class_orthogonality_weight=0.0, context_source='encoder', input_context_pooling='log_average', input_std=None, query_dictionary_size=0, **kwargs):
+                 attention_smoothness_weight=0.0, cross_class_orthogonality_weight=0.0, context_source='encoder', input_context_pooling='log_average', input_std=None, query_dictionary_size=0, dictionary_selection='dynamic', **kwargs):
         super().__init__(**kwargs)
         if not isinstance(queries_per_class, int) or queries_per_class < 1:
             raise ValueError('queries_per_class must be a positive integer')
@@ -112,6 +112,9 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
         elif query_dictionary_size:
             raise ValueError('query_dictionary_size requires dictionary aggregation')
         self.query_dictionary_size = query_dictionary_size
+        if dictionary_selection not in ('static', 'dynamic'):
+            raise ValueError('dictionary_selection must be static or dynamic')
+        self.dictionary_selection = dictionary_selection
         if not math.isfinite(orthogonality_weight) or orthogonality_weight < 0:
             raise ValueError('orthogonality_weight must be finite and nonnegative')
         self.query_aggregation = query_aggregation
@@ -135,6 +138,12 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
             self.selection_logits = self.add_weight(
                 name='selection_logits', shape=(self.classes, self.query_dictionary_size),
                 initializer=tf.keras.initializers.RandomNormal(stddev=0.01))
+            if self.dictionary_selection == 'dynamic':
+                self.selector_projection = self.add_weight(
+                    name='selector_projection', shape=(dimension, dimension), initializer='glorot_uniform')
+                self.selector_bias = self.add_weight(name='selector_bias', shape=(dimension,), initializer='zeros')
+                self.selector_classes = self.add_weight(
+                    name='selector_classes', shape=(self.classes, dimension), initializer='glorot_uniform')
         self.queries = self.add_weight(name='queries', shape=query_shape, initializer='glorot_uniform')
         value_dimension = input_shape[2][-1] if self.context_source == 'input' else dimension
         if self.context_source == 'input' and self.input_std is not None and len(self.input_std) != value_dimension:
@@ -144,49 +153,75 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
         self.bias = self.add_weight(name='bias', shape=(self.classes,), initializer='zeros')
         super().build(input_shape)
 
-    def dictionary_coefficients(self, surrogate_gradient=False):
-        """Exactly K positive entries per class; support is shared across recordings.
+    def dictionary_selection_scores(self, atom_contexts):
+        """Class-conditioned scores from encoder atom contexts, never input powers."""
+        batch = tf.shape(atom_contexts)[0]
+        base = tf.broadcast_to(self.selection_logits[None],
+                               [batch, self.classes, self.query_dictionary_size])
+        if self.dictionary_selection == 'static':
+            return base
+        hidden = tf.tanh(tf.einsum('bmd,df->bmf', atom_contexts, self.selector_projection)
+                         + self.selector_bias)
+        return base + tf.einsum('bmf,cf->bcm', hidden, self.selector_classes) / tf.sqrt(
+            tf.cast(tf.shape(hidden)[-1], hidden.dtype))
+
+    def dictionary_coefficients(self, features=None, valid=None, surrogate_gradient=False, selection_scores=None):
+        """Exactly K positive entries per recording/class, with learned selection.
 
         A dense softmax straight-through gradient lets unselected candidates learn,
         including K=1 (whose hard normalized coefficient is otherwise constant).
         The forward pass always uses the hard top-K coefficients.
         """
-        indices = tf.math.top_k(self.selection_logits, k=self.queries_per_class).indices
+        if selection_scores is None:
+            if features is None:
+                if self.dictionary_selection == 'dynamic':
+                    raise ValueError('Dynamic dictionary selection requires encoder features and valid frames')
+                selection_scores = self.selection_logits
+            else:
+                attention = tf.nn.softmax(self.dictionary_attention_scores(features, valid), axis=1)
+                contexts = tf.einsum('btm,btd->bmd', attention, features)
+                selection_scores = self.dictionary_selection_scores(contexts)
+        indices = tf.math.top_k(selection_scores, k=self.queries_per_class).indices
         mask = tf.reduce_sum(tf.one_hot(indices, self.query_dictionary_size,
-                                       dtype=self.selection_logits.dtype), axis=1) > 0
-        hard = tf.nn.softmax(tf.where(mask, self.selection_logits,
-                                     tf.cast(float('-inf'), self.selection_logits.dtype)), axis=-1)
+                                       dtype=selection_scores.dtype), axis=-2) > 0
+        hard = tf.nn.softmax(tf.where(mask, selection_scores,
+                                     tf.cast(float('-inf'), selection_scores.dtype)), axis=-1)
         if surrogate_gradient:
-            soft = tf.nn.softmax(self.selection_logits, axis=-1)
+            soft = tf.nn.softmax(selection_scores, axis=-1)
             return tf.stop_gradient(hard) + (soft - tf.stop_gradient(soft))
         return hard
 
-    def dictionary_context(self, features, valid, values):
+    def dictionary_attention_scores(self, features, valid):
         queries = (tf.math.l2_normalize(self.queries, axis=-1, epsilon=1e-12)
                    if self.normalize_queries else self.queries)
         scores = tf.einsum('btd,md->btm', features, queries)
         scores /= tf.sqrt(tf.cast(tf.shape(features)[-1], features.dtype))
-        scores = tf.where(valid[..., None], scores, tf.cast(float('-inf'), scores.dtype))
+        return tf.where(valid[..., None], scores, tf.cast(float('-inf'), scores.dtype))
+
+    def dictionary_context(self, features, valid, values):
+        scores = self.dictionary_attention_scores(features, valid)
         atom_attention = tf.nn.softmax(scores, axis=1)
-        coefficients = self.dictionary_coefficients(surrogate_gradient=True)
-        weights = tf.einsum('cm,btm->btc', coefficients, atom_attention)
+        encoder_contexts = tf.einsum('btm,btd->bmd', atom_attention, features)
+        selection_scores = self.dictionary_selection_scores(encoder_contexts)
+        coefficients = self.dictionary_coefficients(selection_scores=selection_scores, surrogate_gradient=True)
+        weights = tf.einsum('bcm,btm->btc', coefficients, atom_attention)
         if self.context_source == 'input' and self.input_context_pooling == 'linear_power':
             # Mix atom attention before power pooling: summing log contexts would
             # give a geometric rather than arithmetic mixture of acoustic power.
             # Work in log space throughout, including very small atom attention.
-            indices = tf.math.top_k(self.selection_logits, k=self.queries_per_class).indices
-            selected_scores = tf.gather(self.selection_logits, indices, batch_dims=1)
+            indices = tf.math.top_k(selection_scores, k=self.queries_per_class).indices
+            selected_scores = tf.gather(selection_scores, indices, axis=2, batch_dims=2)
             log_coefficients = tf.stop_gradient(tf.nn.log_softmax(
                 tf.cast(selected_scores, tf.float64), axis=-1))
             log_attention = tf.nn.log_softmax(tf.cast(scores, tf.float64), axis=1)
             # Avoid an all-minus-infinity reduction on padded frames in backward.
             log_attention = tf.where(valid[..., None], log_attention, tf.zeros_like(log_attention))
-            selected_attention = tf.gather(log_attention, indices, axis=2)
+            selected_attention = tf.gather(log_attention, indices, axis=2, batch_dims=1)
             mixed_scores = tf.reduce_logsumexp(
-                selected_attention + log_coefficients[None, None], axis=-1)
+                selected_attention + log_coefficients[:, None], axis=-1)
             # Retain exact atom/frame gradients through the stable log mixture;
             # use the dense surrogate only for the discrete class selection.
-            surrogate_weights = tf.einsum('cm,btm->btc', coefficients, tf.stop_gradient(atom_attention))
+            surrogate_weights = tf.einsum('bcm,btm->btc', coefficients, tf.stop_gradient(atom_attention))
             safe_weights = tf.where(valid[..., None], surrogate_weights, tf.ones_like(surrogate_weights))
             surrogate_scores = tf.math.log(tf.maximum(safe_weights, tf.cast(1e-30, weights.dtype)))
             surrogate_scores = tf.cast(surrogate_scores, tf.float64)
@@ -197,7 +232,7 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
             pooled = self.power_context(mixed_scores[..., None], values)[:, :, 0]
         else:
             contexts = tf.einsum('btm,btd->bmd', atom_attention, values)
-            pooled = tf.einsum('cm,bmd->bcd', coefficients, contexts)
+            pooled = tf.einsum('bcm,bmd->bcd', coefficients, contexts)
         return pooled, weights
 
     def orthogonality_penalty(self):
@@ -324,7 +359,15 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
                     cross_class_orthogonality_weight=self.cross_class_orthogonality_weight,
                     context_source=self.context_source,
                     input_context_pooling=self.input_context_pooling, input_std=self.input_std,
-                    query_dictionary_size=self.query_dictionary_size)
+                    query_dictionary_size=self.query_dictionary_size,
+                    dictionary_selection=self.dictionary_selection)
+
+    @classmethod
+    def from_config(cls, config):
+        # Old dictionary checkpoints contain only the static selection matrix.
+        config = dict(config)
+        config.setdefault('dictionary_selection', 'static')
+        return cls(**config)
 
 
 @tf.keras.utils.register_keras_serializable(package='ClipClassifier')

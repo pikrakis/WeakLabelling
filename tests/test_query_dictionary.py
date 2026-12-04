@@ -48,6 +48,7 @@ class QueryDictionaryTests(unittest.TestCase):
                  '--attention-smoothness-weight', '.1'])
             config = json.loads((output/'config.json').read_text())
             self.assertEqual(config['query_dictionary_size'], 5)
+            self.assertEqual(config['dictionary_selection'], 'dynamic')
             run(['train_clip_classifier.py', '--resume', str(output), '--epochs', '2'])
             self.assertEqual(len((output/'history.jsonl').read_text().splitlines()), 2)
             run(['predict_clip_classifier.py', '--run-dir', str(output),
@@ -55,6 +56,7 @@ class QueryDictionaryTests(unittest.TestCase):
             with np.load(root/'attention.npz') as exported:
                 self.assertEqual(exported['query_atoms'].shape, (5, 8))
                 self.assertEqual(exported['selected_query_indices'].shape, (10, 2))
+                self.assertEqual(str(exported['dictionary_selection']), 'dynamic')
                 coefficients = exported['class_query_weights']
                 np.testing.assert_array_equal(np.count_nonzero(coefficients, axis=1), 2)
                 np.testing.assert_allclose(exported['weights'].sum(axis=0), 1, atol=1e-6)
@@ -76,13 +78,13 @@ class QueryDictionaryTests(unittest.TestCase):
                 self.assertIsNotNone(gradient)
                 self.assertTrue(np.isfinite(gradient.numpy()).all())
                 self.assertGreater(float(tf.linalg.norm(gradient)), 0)
-            coefficients = head.dictionary_coefficients().numpy()
-            np.testing.assert_array_equal(np.count_nonzero(coefficients, axis=1), k)
-            np.testing.assert_allclose(coefficients.sum(axis=1), 1, atol=1e-6)
+            coefficients = head.dictionary_coefficients(features, valid).numpy()
+            np.testing.assert_array_equal(np.count_nonzero(coefficients, axis=-1), k)
+            np.testing.assert_allclose(coefficients.sum(axis=-1), 1, atol=1e-6)
             scores = tf.einsum('btd,md->btm', features, head.queries) / np.sqrt(6.)
             scores = tf.where(valid[..., None], scores, float('-inf'))
             contexts = tf.einsum('btm,btd->bmd', tf.nn.softmax(scores, axis=1), features)
-            pooled = tf.einsum('cm,bmd->bcd', coefficients, contexts)
+            pooled = tf.einsum('bcm,bmd->bcd', coefficients, contexts)
             expected = tf.einsum('bcd,cd->bc', pooled, head.classifiers) + head.bias
             np.testing.assert_allclose(logits, expected, atol=1e-6)
             np.testing.assert_array_equal(weights[1, 3:], 0)
@@ -114,8 +116,11 @@ class QueryDictionaryTests(unittest.TestCase):
                 restored = tf.keras.models.load_model(path, compile=False)
                 for actual, expected in zip(restored(inputs), model(inputs)):
                     np.testing.assert_allclose(actual, expected, atol=1e-6)
-                np.testing.assert_array_equal(restored.get_layer('class_attention').dictionary_coefficients(),
-                                              head.dictionary_coefficients())
+                encoded = tf.keras.Model(model.input, head.input)(inputs, training=False)
+                restored_head = restored.get_layer('class_attention')
+                restored_encoded = tf.keras.Model(restored.input, restored_head.input)(inputs, training=False)
+                np.testing.assert_array_equal(restored_head.dictionary_coefficients(*restored_encoded[:2]),
+                                              head.dictionary_coefficients(*encoded[:2]))
 
     def test_input_power_contexts_mix_power_not_logarithms(self):
         head = ClassAttentionPooling(2, queries_per_class=2, query_dictionary_size=3,
@@ -130,7 +135,7 @@ class QueryDictionaryTests(unittest.TestCase):
         scale = np.log(10.)/10.
         powers = tf.exp(values * tf.constant([1., 2.]) * scale)
         atom_power = tf.einsum('btm,btd->bmd', attention, powers)
-        mixed_power = tf.einsum('cm,bmd->bcd', head.dictionary_coefficients(), atom_power)
+        mixed_power = tf.einsum('bcm,bmd->bcd', head.dictionary_coefficients(features, valid), atom_power)
         pooled = tf.math.log(mixed_power)/(tf.constant([1., 2.])*scale)
         expected = tf.einsum('bcd,cd->bc', pooled, head.classifiers)+head.bias
         np.testing.assert_allclose(logits, expected, atol=2e-6)
@@ -186,6 +191,61 @@ class QueryDictionaryTests(unittest.TestCase):
                 ClassAttentionPooling(3, query_aggregation='dictionary', **kwargs)
         with self.assertRaises(ValueError):
             ClassAttentionPooling(3, query_dictionary_size=4)
+
+    def test_support_changes_with_recording_and_is_batch_independent(self):
+        head = ClassAttentionPooling(1, queries_per_class=1, query_dictionary_size=2,
+                                     query_aggregation='dictionary')
+        features = tf.constant([[[2., 2.], [-2., -2.]], [[2., -2.], [-2., 2.]]])
+        valid = tf.ones((2, 2), tf.bool)
+        head([features, valid])
+        head.queries.assign([[2., 0.], [-2., 0.]])
+        head.selection_logits.assign([[0., 0.]])
+        head.selector_projection.assign(tf.eye(2))
+        head.selector_bias.assign([0., 0.])
+        head.selector_classes.assign([[0., 2.]])
+        weights = head.dictionary_coefficients(features, valid).numpy()
+        np.testing.assert_array_equal(weights[:, 0], [[1., 0.], [0., 1.]])
+        for index in range(2):
+            np.testing.assert_allclose(head.dictionary_coefficients(features[index:index+1], valid[index:index+1]),
+                                       weights[index:index+1], atol=1e-7)
+        with self.assertRaisesRegex(ValueError, 'requires encoder'):
+            head.dictionary_coefficients()
+
+    def test_selector_receives_gradients_through_unselected_atom_contexts(self):
+        tf.keras.utils.set_random_seed(31)
+        head = ClassAttentionPooling(2, queries_per_class=1, query_dictionary_size=5,
+                                     query_aggregation='dictionary')
+        features = tf.random.normal((2, 5, 6))
+        valid = tf.ones((2, 5), tf.bool)
+        with tf.GradientTape() as tape:
+            logits, _ = head([features, valid])
+            loss = tf.reduce_sum(tf.nn.sigmoid_cross_entropy_with_logits(
+                labels=tf.constant([[1., 0.], [0., 1.]]), logits=logits))
+        variables = [head.queries, head.selector_projection, head.selector_bias,
+                     head.selector_classes, head.selection_logits]
+        gradients = tape.gradient(loss, variables)
+        for gradient in gradients:
+            self.assertTrue(np.isfinite(gradient.numpy()).all())
+            self.assertGreater(float(tf.linalg.norm(gradient)), 0)
+        # All atoms can learn through their effect on the dense selection surrogate.
+        self.assertTrue((np.linalg.norm(gradients[0].numpy(), axis=-1) > 0).all())
+
+    def test_legacy_static_configuration_preserves_weights_and_outputs(self):
+        legacy = ClassAttentionPooling(2, queries_per_class=2, query_dictionary_size=3,
+            query_aggregation='dictionary', dictionary_selection='static')
+        features = tf.random.normal((2, 4, 6))
+        valid = tf.ones((2, 4), tf.bool)
+        expected = legacy([features, valid])
+        config = legacy.get_config()
+        config.pop('dictionary_selection')
+        restored = ClassAttentionPooling.from_config(config)
+        restored([features, valid])
+        restored.set_weights(legacy.get_weights())
+        self.assertEqual(restored.dictionary_selection, 'static')
+        for actual, target in zip(restored([features, valid]), expected):
+            np.testing.assert_array_equal(actual, target)
+        np.testing.assert_allclose(restored.dictionary_coefficients(features, valid)[0],
+                                   restored.dictionary_coefficients(features, valid)[1])
 
 
 if __name__ == '__main__':
