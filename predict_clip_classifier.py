@@ -68,7 +68,15 @@ def main():
             events=intervals), indent=2))
     if args.attention_output:
         attention_labels = LABELS[1:] if any(layer.name == 'speech_head' for layer in model.layers) else LABELS
+        head = model.get_layer('class_attention')
+        dictionary = {}
+        if head.query_aggregation == 'dictionary':
+            coefficients = head.dictionary_coefficients().numpy()
+            dictionary = dict(query_atoms=head.queries.numpy(), class_query_weights=coefficients,
+                              selected_query_indices=np.argsort(-coefficients, axis=-1)[:, :head.queries_per_class],
+                              query_dictionary_size=head.query_dictionary_size)
         np.savez(args.attention_output, weights=attention.numpy()[0], labels=np.asarray(attention_labels),
+                 **dictionary,
                  queries_per_class=model.get_layer('class_attention').queries_per_class,
                  query_aggregation=model.get_layer('class_attention').query_aggregation,
                  normalize_queries=model.get_layer('class_attention').normalize_queries,

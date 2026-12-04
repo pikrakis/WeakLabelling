@@ -113,9 +113,11 @@ def main():
                         help='Hidden units in the optional speech MLP (default: 128)')
     parser.add_argument('--heads', type=int, default=4)
     parser.add_argument('--queries-per-class', type=int, default=1,
-                        help='Learned pooling vectors per class, concatenated before classification (default: 1)')
-    parser.add_argument('--query-aggregation', choices=['concat', 'sum'], default='concat',
-                        help='Concatenate pooled summaries, or sum scores before one temporal softmax')
+                        help='Pooling vectors per class; exact selected atom count in dictionary mode (default: 1)')
+    parser.add_argument('--query-aggregation', choices=['concat', 'sum', 'dictionary'], default='concat',
+                        help='Concatenate contexts, sum scores, or sparsely mix shared query contexts')
+    parser.add_argument('--query-dictionary-size', type=int, default=0,
+                        help='Shared learned query pool size M; required for dictionary aggregation')
     parser.add_argument('--context-source', choices=['encoder', 'input'], default='encoder',
                         help='Attention-weighted context values: encoder features (default) or normalized input')
     parser.add_argument('--normalize-queries', action='store_true',
@@ -176,6 +178,13 @@ def main():
         parser.error('--patience must be a positive integer')
     if args.queries_per_class < 1:
         parser.error('--queries-per-class must be a positive integer')
+    if args.query_aggregation == 'dictionary':
+        if args.query_dictionary_size < args.queries_per_class:
+            parser.error('--query-dictionary-size must be at least --queries-per-class')
+        if args.orthogonality_weight or args.cross_class_orthogonality_weight:
+            parser.error('Class query orthogonality penalties are unavailable for a shared dictionary')
+    elif args.query_dictionary_size:
+        parser.error('--query-dictionary-size requires --query-aggregation dictionary')
     if args.speech_hidden_units < 1:
         parser.error('--speech-hidden-units must be a positive integer')
     if not math.isfinite(args.orthogonality_weight) or args.orthogonality_weight < 0:
@@ -396,6 +405,7 @@ def main():
                                 feedforward=args.feedforward, dropout=args.dropout,
                                 queries_per_class=args.queries_per_class, encoder=args.encoder,
                                 query_aggregation=args.query_aggregation, context_source=args.context_source, input_std=std.tolist(),
+                                query_dictionary_size=args.query_dictionary_size,
                                 orthogonality_weight=args.orthogonality_weight,
                                 cross_class_orthogonality_weight=args.cross_class_orthogonality_weight,
                                 normalize_queries=args.normalize_queries,

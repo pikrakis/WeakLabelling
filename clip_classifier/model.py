@@ -78,14 +78,14 @@ class BiGRUBlock(tf.keras.layers.Layer):
 
 @tf.keras.utils.register_keras_serializable(package='ClipClassifier')
 class ClassAttentionPooling(tf.keras.layers.Layer):
-    """Concatenate K pooled summaries per class; weights are [B,T,C,K] for K>1.
+    """Class-specific queries or a shared dictionary with K selected atoms/class.
 
-    K=1 preserves the original parameter shapes and [B,T,C] attention export,
-    allowing existing single-query checkpoints to load without conversion.
+    Concat exports [B,T,C,K] for K>1; sum/dictionary export [B,T,C].
+    Legacy K=1 parameter shapes and configuration defaults remain unchanged.
     """
     def __init__(self, classes, queries_per_class=1, query_aggregation='concat',
                  orthogonality_weight=0.0, normalize_queries=False,
-                 attention_smoothness_weight=0.0, cross_class_orthogonality_weight=0.0, context_source='encoder', input_context_pooling='log_average', input_std=None, **kwargs):
+                 attention_smoothness_weight=0.0, cross_class_orthogonality_weight=0.0, context_source='encoder', input_context_pooling='log_average', input_std=None, query_dictionary_size=0, **kwargs):
         super().__init__(**kwargs)
         if not isinstance(queries_per_class, int) or queries_per_class < 1:
             raise ValueError('queries_per_class must be a positive integer')
@@ -100,8 +100,18 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
         self.context_source = context_source
         self.classes = classes
         self.queries_per_class = queries_per_class
-        if query_aggregation not in ('concat', 'sum'):
-            raise ValueError('query_aggregation must be concat or sum')
+        if query_aggregation not in ('concat', 'sum', 'dictionary'):
+            raise ValueError('query_aggregation must be concat, sum or dictionary')
+        if not isinstance(query_dictionary_size, int) or query_dictionary_size < 0:
+            raise ValueError('query_dictionary_size must be a nonnegative integer')
+        if query_aggregation == 'dictionary':
+            if query_dictionary_size < queries_per_class:
+                raise ValueError('query_dictionary_size must be at least queries_per_class')
+            if orthogonality_weight or cross_class_orthogonality_weight:
+                raise ValueError('Class query orthogonality penalties are unavailable for a shared dictionary')
+        elif query_dictionary_size:
+            raise ValueError('query_dictionary_size requires dictionary aggregation')
+        self.query_dictionary_size = query_dictionary_size
         if not math.isfinite(orthogonality_weight) or orthogonality_weight < 0:
             raise ValueError('orthogonality_weight must be finite and nonnegative')
         self.query_aggregation = query_aggregation
@@ -120,6 +130,11 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
             raise ValueError('Orthogonal query count cannot exceed the feature dimension')
         query_shape = ((self.classes, dimension) if self.queries_per_class == 1 else
                        (self.classes, self.queries_per_class, dimension))
+        if self.query_aggregation == 'dictionary':
+            query_shape = (self.query_dictionary_size, dimension)
+            self.selection_logits = self.add_weight(
+                name='selection_logits', shape=(self.classes, self.query_dictionary_size),
+                initializer=tf.keras.initializers.RandomNormal(stddev=0.01))
         self.queries = self.add_weight(name='queries', shape=query_shape, initializer='glorot_uniform')
         value_dimension = input_shape[2][-1] if self.context_source == 'input' else dimension
         if self.context_source == 'input' and self.input_std is not None and len(self.input_std) != value_dimension:
@@ -128,6 +143,40 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
         self.classifiers = self.add_weight(name='classifiers', shape=(self.classes, width), initializer='glorot_uniform')
         self.bias = self.add_weight(name='bias', shape=(self.classes,), initializer='zeros')
         super().build(input_shape)
+
+    def dictionary_coefficients(self, surrogate_gradient=False):
+        """Exactly K positive entries per class; support is shared across recordings.
+
+        A dense softmax straight-through gradient lets unselected candidates learn,
+        including K=1 (whose hard normalized coefficient is otherwise constant).
+        The forward pass always uses the hard top-K coefficients.
+        """
+        indices = tf.math.top_k(self.selection_logits, k=self.queries_per_class).indices
+        mask = tf.reduce_sum(tf.one_hot(indices, self.query_dictionary_size,
+                                       dtype=self.selection_logits.dtype), axis=1) > 0
+        hard = tf.nn.softmax(tf.where(mask, self.selection_logits,
+                                     tf.cast(float('-inf'), self.selection_logits.dtype)), axis=-1)
+        if surrogate_gradient:
+            soft = tf.nn.softmax(self.selection_logits, axis=-1)
+            return tf.stop_gradient(hard) + (soft - tf.stop_gradient(soft))
+        return hard
+
+    def dictionary_context(self, features, valid, values):
+        queries = (tf.math.l2_normalize(self.queries, axis=-1, epsilon=1e-12)
+                   if self.normalize_queries else self.queries)
+        scores = tf.einsum('btd,md->btm', features, queries)
+        scores /= tf.sqrt(tf.cast(tf.shape(features)[-1], features.dtype))
+        scores = tf.where(valid[..., None], scores, tf.cast(float('-inf'), scores.dtype))
+        atom_attention = tf.nn.softmax(scores, axis=1)
+        if self.context_source == 'input' and self.input_context_pooling == 'linear_power':
+            # Pool each atom in power space before mixing its normalized log context.
+            contexts = self.power_context(scores[:, :, None, :], values)[:, 0]
+        else:
+            contexts = tf.einsum('btm,btd->bmd', atom_attention, values)
+        coefficients = self.dictionary_coefficients(surrogate_gradient=True)
+        pooled = tf.einsum('cm,bmd->bcd', coefficients, contexts)
+        weights = tf.einsum('cm,btm->btc', coefficients, atom_attention)
+        return pooled, weights
 
     def orthogonality_penalty(self):
         """Sum class penalties; normalize query directions and average ordered pairs.
@@ -154,6 +203,8 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
             self.classes * (self.classes - 1) * self.queries_per_class ** 2)
 
     def weighted_cross_class_penalty(self):
+        if not self.cross_class_orthogonality_weight:
+            return tf.zeros((), dtype=self.queries.dtype)
         return self.cross_class_orthogonality_weight * self.cross_class_orthogonality_penalty()
 
     @staticmethod
@@ -206,6 +257,11 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
                                   message='Scores and context values need matching batch/time axes')
         tf.debugging.assert_equal(tf.reduce_all(tf.reduce_any(valid, axis=1)), True,
                                   message='Each clip must have at least one valid frame')
+        if self.query_aggregation == 'dictionary':
+            pooled, weights = self.dictionary_context(features, valid, values)
+            if self.attention_smoothness_weight:
+                self.add_loss(self.attention_smoothness_weight * self.smoothness_penalty(weights, valid))
+            return tf.einsum('bcd,cd->bc', pooled, self.classifiers) + self.bias, weights
         queries = self.queries[:, None, :] if self.queries_per_class == 1 else self.queries
         if self.normalize_queries:
             queries = tf.math.l2_normalize(queries, axis=-1, epsilon=1e-12)
@@ -245,7 +301,8 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
                     attention_smoothness_weight=self.attention_smoothness_weight,
                     cross_class_orthogonality_weight=self.cross_class_orthogonality_weight,
                     context_source=self.context_source,
-                    input_context_pooling=self.input_context_pooling, input_std=self.input_std)
+                    input_context_pooling=self.input_context_pooling, input_std=self.input_std,
+                    query_dictionary_size=self.query_dictionary_size)
 
 
 @tf.keras.utils.register_keras_serializable(package='ClipClassifier')
@@ -341,7 +398,7 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
                  attention_smoothness_weight=0.0, speech_head='attention', speech_hidden_units=128,
                  cross_class_orthogonality_weight=0.0, sed_head=False, masked_feature_head=False, masked_hidden_units=128,
                  sed_decoder='linear', sed_hidden_units=128, context_source='encoder',
-                 input_context_pooling='linear_power', input_std=None):
+                 input_context_pooling='linear_power', input_std=None, query_dictionary_size=0):
     """Return classifier and an inspection model sharing all parameters.
 
     For input contexts, input_std must match the per-bin standard deviations
@@ -381,6 +438,7 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
     attention_classes = classes if speech_head == 'attention' else classes - 1
     logits, weights = ClassAttentionPooling(attention_classes, queries_per_class=queries_per_class,
                                            query_aggregation=query_aggregation,
+                                           query_dictionary_size=query_dictionary_size,
                                            orthogonality_weight=orthogonality_weight,
                                            cross_class_orthogonality_weight=cross_class_orthogonality_weight,
                                            normalize_queries=normalize_queries,

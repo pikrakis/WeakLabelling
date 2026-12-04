@@ -49,6 +49,52 @@ Padding is excluded from Transformer keys and class attention pooling. Positiona
 encoding and Transformer outputs at padded positions are zeroed. Attention
 weights can be exported as evidence weights, **not onset/offset predictions**.
 
+## Shared sparse query dictionary
+
+Append these options to a new clip-classifier training run:
+
+```bash
+--query-aggregation dictionary --query-dictionary-size 64 --queries-per-class 4
+```
+
+This learns a shared pool of M=64 query atoms and a class-by-atom selection score
+matrix. Each atom independently attends over valid encoder frames and extracts
+an audio-dependent context. Each class selects exactly K=4 distinct atoms and
+combines their contexts using positive coefficients summing to one. The support
+and coefficients are learned per class and shared across recordings; atoms may
+be reused by different classes. The classifier receives one context vector per
+class, rather than a concatenation. Selection occurs after each atom's temporal
+softmax, not by combining query vectors or scores before temporal attention.
+
+Both atoms and selection scores train jointly through classification. Forward
+passes use hard top-K selection with softmax over selected scores. Backpropagation
+uses a dense-softmax straight-through surrogate for the selection scores so that
+unselected candidates can learn and K=1 selection receives gradients. This is a
+biased gradient estimator, not differentiation through the discrete top-K support.
+Only selected atoms receive context gradients on a particular step. K must be
+between 1 and M. There is no reconstruction loss or speedup objective.
+
+Both encoders, auxiliary heads, query normalization, temporal smoothness,
+checkpoint/resume and the optional separate Speech MLP are supported. With the
+Speech MLP, only the other nine classes have dictionary coefficient rows.
+The existing within-class and cross-class orthogonality options are rejected in
+dictionary mode because their class-specific-query interpretation does not apply
+to a shared pool. Existing concat/sum modes and legacy checkpoints retain their
+behavior. Dictionary mode requires a new run.
+
+For `--context-source input`, each atom pools its context using the existing
+input-pooling convention (linear power for new runs), then class coefficients
+mix those contexts. In linear-power mode this is a mixture of normalized log
+contexts after power pooling, not power pooling under a mixed attention map.
+
+Prediction's `--attention-output` exports effective class temporal weights with
+shape [T,C], plus `query_atoms` [M,D], `class_query_weights` [C,M],
+`selected_query_indices` [C,K], and `query_dictionary_size`. The effective maps
+are coefficient-weighted atom attention maps. In linear-power input mode, they
+do not alone reproduce the mixed log contexts described above. Learned dictionary
+parameters are stored in Keras checkpoints; hyperparameters are saved in the run
+configuration and restored on resume.
+
 ## Optional separate speech head
 
 By default, `--speech-head attention` uses class-specific attention for all ten
