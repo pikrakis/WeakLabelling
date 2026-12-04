@@ -82,16 +82,20 @@ dictionary mode because their class-specific-query interpretation does not apply
 to a shared pool. Existing concat/sum modes and legacy checkpoints retain their
 behavior. Dictionary mode requires a new run.
 
-For `--context-source input`, each atom pools its context using the existing
-input-pooling convention (linear power for new runs), then class coefficients
-mix those contexts. In linear-power mode this is a mixture of normalized log
-contexts after power pooling, not power pooling under a mixed attention map.
+For `--context-source input`, new runs combine the selected atoms' temporal
+attention maps, average linear mel power under that combined map, then convert
+once to normalized log scale. This preserves the input-power convention used by
+the other pooling modes: class coefficients never average logarithms of power.
+The forward reduction uses float64 log-sum-exp to handle extreme values and small
+normalization scales. Atom/frame gradients follow that stable reduction;
+selection uses the straight-through surrogate (with a 1e-30 floor only in its
+backward calculation). Legacy log-average checkpoints retain their convention.
 
 Prediction's `--attention-output` exports effective class temporal weights with
 shape [T,C], plus `query_atoms` [M,D], `class_query_weights` [C,M],
 `selected_query_indices` [C,K], and `query_dictionary_size`. The effective maps
-are coefficient-weighted atom attention maps. In linear-power input mode, they
-do not alone reproduce the mixed log contexts described above. Learned dictionary
+are coefficient-weighted atom attention maps and define the class power pooling
+in input mode. Learned dictionary
 parameters are stored in Keras checkpoints; hyperparameters are saved in the run
 configuration and restored on resume.
 

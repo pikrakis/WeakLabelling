@@ -168,14 +168,36 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
         scores /= tf.sqrt(tf.cast(tf.shape(features)[-1], features.dtype))
         scores = tf.where(valid[..., None], scores, tf.cast(float('-inf'), scores.dtype))
         atom_attention = tf.nn.softmax(scores, axis=1)
+        coefficients = self.dictionary_coefficients(surrogate_gradient=True)
+        weights = tf.einsum('cm,btm->btc', coefficients, atom_attention)
         if self.context_source == 'input' and self.input_context_pooling == 'linear_power':
-            # Pool each atom in power space before mixing its normalized log context.
-            contexts = self.power_context(scores[:, :, None, :], values)[:, 0]
+            # Mix atom attention before power pooling: summing log contexts would
+            # give a geometric rather than arithmetic mixture of acoustic power.
+            # Work in log space throughout, including very small atom attention.
+            indices = tf.math.top_k(self.selection_logits, k=self.queries_per_class).indices
+            selected_scores = tf.gather(self.selection_logits, indices, batch_dims=1)
+            log_coefficients = tf.stop_gradient(tf.nn.log_softmax(
+                tf.cast(selected_scores, tf.float64), axis=-1))
+            log_attention = tf.nn.log_softmax(tf.cast(scores, tf.float64), axis=1)
+            # Avoid an all-minus-infinity reduction on padded frames in backward.
+            log_attention = tf.where(valid[..., None], log_attention, tf.zeros_like(log_attention))
+            selected_attention = tf.gather(log_attention, indices, axis=2)
+            mixed_scores = tf.reduce_logsumexp(
+                selected_attention + log_coefficients[None, None], axis=-1)
+            # Retain exact atom/frame gradients through the stable log mixture;
+            # use the dense surrogate only for the discrete class selection.
+            surrogate_weights = tf.einsum('cm,btm->btc', coefficients, tf.stop_gradient(atom_attention))
+            safe_weights = tf.where(valid[..., None], surrogate_weights, tf.ones_like(surrogate_weights))
+            surrogate_scores = tf.math.log(tf.maximum(safe_weights, tf.cast(1e-30, weights.dtype)))
+            surrogate_scores = tf.cast(surrogate_scores, tf.float64)
+            mixed_scores = (mixed_scores +
+                            (surrogate_scores - tf.stop_gradient(surrogate_scores)))
+            mixed_scores = tf.where(valid[..., None], mixed_scores,
+                                    tf.constant(float('-inf'), tf.float64))
+            pooled = self.power_context(mixed_scores[..., None], values)[:, :, 0]
         else:
             contexts = tf.einsum('btm,btd->bmd', atom_attention, values)
-        coefficients = self.dictionary_coefficients(surrogate_gradient=True)
-        pooled = tf.einsum('cm,bmd->bcd', coefficients, contexts)
-        weights = tf.einsum('cm,btm->btc', coefficients, atom_attention)
+            pooled = tf.einsum('cm,bmd->bcd', coefficients, contexts)
         return pooled, weights
 
     def orthogonality_penalty(self):

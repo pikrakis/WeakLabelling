@@ -44,6 +44,7 @@ class QueryDictionaryTests(unittest.TestCase):
                  '--dimension', '8', '--heads', '2', '--layers', '1', '--feedforward', '16',
                  '--dropout', '0', '--query-aggregation', 'dictionary',
                  '--query-dictionary-size', '5', '--queries-per-class', '2',
+                 '--context-source', 'input', '--normalize-queries', '--class-weighting', 'balanced',
                  '--attention-smoothness-weight', '.1'])
             config = json.loads((output/'config.json').read_text())
             self.assertEqual(config['query_dictionary_size'], 5)
@@ -116,7 +117,7 @@ class QueryDictionaryTests(unittest.TestCase):
                 np.testing.assert_array_equal(restored.get_layer('class_attention').dictionary_coefficients(),
                                               head.dictionary_coefficients())
 
-    def test_input_power_contexts_are_mixed_after_atom_pooling(self):
+    def test_input_power_contexts_mix_power_not_logarithms(self):
         head = ClassAttentionPooling(2, queries_per_class=2, query_dictionary_size=3,
             query_aggregation='dictionary', context_source='input',
             input_context_pooling='linear_power', input_std=[1., 2.])
@@ -129,10 +130,53 @@ class QueryDictionaryTests(unittest.TestCase):
         scale = np.log(10.)/10.
         powers = tf.exp(values * tf.constant([1., 2.]) * scale)
         atom_power = tf.einsum('btm,btd->bmd', attention, powers)
-        atom_contexts = tf.math.log(atom_power)/(tf.constant([1., 2.])*scale)
-        pooled = tf.einsum('cm,bmd->bcd', head.dictionary_coefficients(), atom_contexts)
+        mixed_power = tf.einsum('cm,bmd->bcd', head.dictionary_coefficients(), atom_power)
+        pooled = tf.math.log(mixed_power)/(tf.constant([1., 2.])*scale)
         expected = tf.einsum('bcd,cd->bc', pooled, head.classifiers)+head.bias
         np.testing.assert_allclose(logits, expected, atol=2e-6)
+
+    def test_input_power_padding_gradients_and_extreme_values(self):
+        head = ClassAttentionPooling(2, queries_per_class=1, query_dictionary_size=3,
+            query_aggregation='dictionary', context_source='input', normalize_queries=True,
+            input_context_pooling='linear_power', input_std=[1e-5, 2.])
+        features = tf.Variable(tf.random.normal((2, 4, 6)))
+        values = tf.Variable(tf.random.normal((2, 4, 2)))
+        valid = tf.constant([[True]*4, [True]*2+[False]*2])
+        with tf.GradientTape() as tape:
+            logits, weights = head([features, valid, values])
+            loss = tf.reduce_sum(tf.square(logits))
+        for gradient in tape.gradient(loss, [features, values, head.queries, head.selection_logits]):
+            self.assertTrue(np.isfinite(gradient.numpy()).all())
+            self.assertGreater(float(tf.linalg.norm(gradient)), 0)
+        padded_features = tf.concat([features, tf.ones((2, 2, 6))*10000], axis=1)
+        padded_values = tf.concat([values, tf.ones((2, 2, 2))*10000], axis=1)
+        padded_valid = tf.concat([valid, tf.zeros((2, 2), tf.bool)], axis=1)
+        np.testing.assert_allclose(head([padded_features, padded_valid, padded_values])[0], logits, atol=1e-6)
+        extreme = tf.constant([[[-10000., -10000.], [10000., 10000.]]]*2)
+        self.assertTrue(np.isfinite(head([features[:, :2], tf.ones((2, 2), tf.bool), extreme])[0]).all())
+
+    def test_power_pooling_preserves_tiny_attention_with_large_power(self):
+        head = ClassAttentionPooling(1, queries_per_class=1, query_dictionary_size=1,
+            query_aggregation='dictionary', context_source='input',
+            input_context_pooling='linear_power')
+        features = tf.Variable([[[0.], [-1000.]]])
+        values = tf.constant([[[0.], [10000.]]])
+        valid = tf.ones((1, 2), tf.bool)
+        head([features, valid, values])
+        head.queries.assign([[1.]])
+        head.classifiers.assign([[1.]])
+        head.bias.assign([0.])
+        with tf.GradientTape() as tape:
+            logits, _ = head([features, valid, values])
+        gradient = tape.gradient(logits, features)
+        scale = np.log(10.)/10.
+        expected = (np.logaddexp(0., -1000.+10000.*scale)-np.logaddexp(0., -1000.))/scale
+        self.assertAlmostEqual(float(logits[0, 0]), expected, places=3)
+        self.assertTrue(np.isfinite(gradient.numpy()).all())
+        self.assertGreater(float(tf.linalg.norm(gradient)), 0)
+        head.input_std = [1e-5]
+        zeros, _ = head([features, valid, tf.zeros_like(values)])
+        np.testing.assert_allclose(zeros, 0., atol=1e-7)
 
     def test_invalid_configuration(self):
         for kwargs in (dict(query_dictionary_size=1, queries_per_class=2),
