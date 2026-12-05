@@ -1,0 +1,769 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=24mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,microtype,amsmath,amssymb,mathtools,bm,booktabs,array}
+\usepackage[dvipsnames]{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage[colorlinks=true,linkcolor=MidnightBlue,urlcolor=MidnightBlue,citecolor=MidnightBlue]{hyperref}
+\usepackage{enumitem,fancyhdr,listings}
+\hypersetup{pdftitle={Learned Sparse Dictionaries for Audio Reconstruction},
+pdfauthor={Mathematical formulation and implementation notes},
+pdfsubject={Unrolled weighted sparse coding with a hard per-frame atom budget}}
+\setlist{nosep,leftmargin=*}
+\setlength{\emergencystretch}{2em}
+\setlength{\headheight}{14pt}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\small Learned Sparse Dictionaries}
+\fancyhead[R]{\small Reconstruction formulation}\fancyfoot[C]{\thepage}
+\lstset{basicstyle=\ttfamily\small,breaklines=true,columns=fullflexible,
+frame=single,rulecolor=\color{gray!40},backgroundcolor=\color{gray!4},showstringspaces=false}
+\newcommand{\R}{\mathbb R}
+\newcommand{\Loss}{\mathcal L}
+\newcommand{\diag}{\operatorname{diag}}
+\newcommand{\supp}{\operatorname{supp}}
+\newcommand{\relu}{\operatorname{ReLU}}
+\newcommand{\softplus}{\operatorname{softplus}}
+\newcommand{\sigmoid}{\operatorname{sigmoid}}
+\newcommand{\prox}{\operatorname{prox}}
+\newcommand{\shrink}{\mathcal S}
+\newcommand{\hard}{\mathcal H}
+\title{Learned Sparse Dictionaries\\for Audio Reconstruction\\[5pt]
+\large Unrolled inference, a hard per-frame atom budget,\\and energy-weighted reconstruction}
+\author{Mathematical formulation and implementation notes}
+\date{6 December 2026}
+\begin{document}
+\maketitle
+\begin{abstract}
+This revised formulation studies reconstruction of audio features using a shared
+learned dictionary and sparse coefficients inferred separately for each recording.
+The computation graph unrolls residual-based sparse-coding updates and learns
+the atoms through both inference and reconstruction. A hard constraint permits
+at most $L$ atoms to participate in reconstructing any frame. Target-derived
+energy weights reduce the relative contribution of quiet time-frequency bins;
+the same weights appear in the loss and the inference updates. We derive the
+weighted gradient, a safe step bound, the combined soft-threshold/top-$L$
+operator, the final support-preserving weighted least-squares correction, and
+the paths through which atoms learn. All equations are tied to the
+current standalone reconstruction scripts. This experiment uses no class labels
+or attention mechanism. Functional verification is distinguished from empirical
+claims about representation quality.
+\end{abstract}
+\setcounter{tocdepth}{1}
+\tableofcontents
+\newpage
+
+\section{The complete computation graph: read this first}
+The current refit-enabled run has three distinct computations: infer a sparse
+support and provisional values; improve values on that support; then reconstruct
+and measure error. Only the dictionary is trainable in the latest command.
+Codes, supports and target weights are recomputed for each recording.
+
+\begin{center}
+\begin{tikzpicture}[>={Latex},
+ box/.style={draw=MidnightBlue,rounded corners,align=center,minimum height=11mm,font=\small},
+ note/.style={font=\scriptsize,align=center}]
+\node[box,text width=43mm] (data) at (-3.7,0) {Observed $X$, fixed $\mu,\sigma$\\target weights $\Omega(X)$};
+\node[box,text width=43mm] (param) at (3.7,0) {Trainable raw atoms $V$\\normalize columns: $D(V)$};
+\node[box,text width=65mm] (infer) at (0,-1.7)
+ {$A^{(0)}=0$; repeat $K$ residual updates\\weighted gradient, shrinkage, top-$L$};
+\node[box,text width=65mm] (support) at (0,-3.3)
+ {Provisional codes $A^{(K)}$\\gather active indices and values};
+\node[box,text width=65mm] (refit) at (0,-4.9)
+ {Refit on the same support\\Gram matrix, damped Cholesky solve, acceptance};
+\node[box,text width=65mm] (decode) at (0,-6.5)
+ {Scatter accepted values to $A^{\rm out}$\\decode $\widehat X=D A^{\rm out}$};
+\node[box,text width=65mm] (loss) at (0,-8.1)
+ {Weighted reconstruction loss\\backpropagate; Adam updates $V$};
+\draw[->] (data.south) |- (infer.west);
+\draw[->] (param.south) |- (infer.east);
+\draw[->] (infer)--(support);\draw[->] (support)--(refit);
+\draw[->] (refit)--(decode);\draw[->] (decode)--(loss);
+\draw[->] (data.west) -- (-6.3,0) -- (-6.3,-4.9) -- (refit.west);
+\draw[->] (-6.3,-4.9) -- (-6.3,-8.1) -- (loss.west);
+\draw[->] (param.east) -- (6.3,0) -- (6.3,-4.9) -- (refit.east);
+\draw[->] (6.3,-4.9) -- (6.3,-6.5) -- (decode.east);
+\end{tikzpicture}
+\end{center}
+
+Solid arrows show forward dependencies. Backpropagation traverses the continuous
+operations in reverse, including dictionary normalization, residual products,
+the spectral step bound, and the accepted linear solve. It does not differentiate
+the discrete support indices or the acceptance decision. Their selected branch
+is used for the local derivative. Nothing in this graph uses a class label.
+
+With refitting disabled, $A^{\rm out}=A^{(K)}$. With it enabled, only values on
+the inferred support can change; zero entries cannot become active. The scalar
+damping $\rho$ is fixed, not learned. Step/threshold parameters are trainable
+only if explicitly enabled; the latest command does not enable them.
+
+\section{The object being learned}
+For recording $n$, let $X_n\in\R^{F\times T_n}$ contain normalized log-mel
+vectors as columns. The shared dictionary and recording-dependent codes are
+\begin{equation}
+ D=[d_1,\ldots,d_M]\in\R^{F\times M},\qquad
+ A_n=[a_{n1},\ldots,a_{nT_n}]\in\R^{M\times T_n}.
+\end{equation}
+Reconstruction is
+\begin{equation}
+ \boxed{\widehat X_n=DA_n,\qquad \widehat x_{nt}=\sum_{m=1}^M a_{nmt}d_m.}
+ \label{eq:reconstruct}
+\end{equation}
+The atoms $D$ are learned parameters shared by every recording and frame. Codes
+$A_n=A^{\rm out}(X_n;D)$ are intermediate graph activations recomputed for each
+input, not a separately stored trainable matrix for each recording. The input
+itself is the reconstruction target. Neither labels nor a classifier are needed.
+
+\begin{center}
+\begin{tabular}{@{}lll@{}}\toprule
+Symbol & Shape & Meaning\\\midrule
+$X_n$ & $F\times T_n$ & Normalized log-mel target\\
+$D$ & $F\times M$ & Learned dictionary, one atom per column\\
+$A_n$ & $M\times T_n$ & Signed sparse coefficients\\
+$\Omega_n$ & $F\times T_n$ & Nonnegative target-derived error weights\\
+$\widehat X_n$ & $F\times T_n$ & Reconstructed features\\
+$K$ & scalar & Number of unrolled inference layers\\
+$L$ & scalar & Maximum participating atoms per frame\\
+$\lambda$ & scalar & Optional coefficient sparsity penalty\\\bottomrule
+\end{tabular}
+\end{center}
+The sparse matrix $A_n$ and weight map $\Omega_n$ have different roles and
+dimensions. $A_n$ describes atom combinations; $\Omega_n$ determines the cost
+of reconstruction errors. They must not be conflated.
+
+The implementation uses $F=128$ feature bins. Its tensor layouts are
+$[B,T,F]$ for features, $[F,M]$ for atoms, and $[B,T,M]$ for codes. The equations
+use column vectors, so exported codes must be transposed to obtain mathematical
+$A_n$. With $M=256$, $L=16$, each frame uses at most 16 atoms from the shared pool.
+Different frames may choose different subsets.
+
+\section{Reconstruction coordinates and target energy}
+\subsection{Standardization is not an energy measurement}
+Let $b_{nft}$ denote the original cached log-mel value in dB. Training-only
+statistics normalize each frequency bin:
+\begin{equation}
+ x_{nft}=\frac{b_{nft}-\mu_f}{\sigma_f},\qquad \sigma_f>0,
+ \qquad b_{nft}=\mu_f+\sigma_f x_{nft}.
+ \label{eq:standardization}
+\end{equation}
+An equally negative standardized value need not correspond to equally low
+acoustic energy at different frequencies. Thus energy weights must be computed
+from $b$, not directly from $x$. Existing cached features and normalization are
+reused. The target powers are those represented by the preprocessing, including
+its floor; the model cannot recover energy detail already removed by that floor.
+
+The reconstruction error remains in normalized log-mel coordinates. If
+$\widehat b_{nft}=\mu_f+\sigma_f\widehat x_{nft}$, then
+\begin{equation}
+ \omega_{nft}(\widehat x_{nft}-x_{nft})^2
+ =\frac{\omega_{nft}}{\sigma_f^2}(\widehat b_{nft}-b_{nft})^2.
+\end{equation}
+Frequency standardization therefore still affects error geometry. Energy weighting
+does not convert this objective to squared error in linear power or waveform space.
+
+\subsection{Relative power weights}
+For each recording, take the peak over valid time-frequency bins:
+\begin{equation}
+ b_n^{\max}=\max_{f,t} b_{nft}.
+\end{equation}
+Let $\gamma>0$ be the power-weight exponent and $\varepsilon\in[0,1]$ the raw
+weight floor. Define
+\begin{align}
+ r_{nft}&=\max\!\left\{\varepsilon,
+       10^{\gamma(b_{nft}-b_n^{\max})/10}\right\},\\
+ \bar r_n&=\frac1{F T_n}\sum_{f,t}r_{nft},\qquad
+ \boxed{\omega_{nft}=r_{nft}/\bar r_n.}
+ \label{eq:weights}
+\end{align}
+If $b=10\log_{10}P$, the unfloored expression is
+$(P_{nft}/P_n^{\max})^\gamma$. The default $\gamma=0.5$ is a square-root
+power weighting; $\gamma=1$ gives a stronger linear-power preference. It is not
+a hearing-sensitivity or perceptual masking model.
+
+\begin{center}
+\begin{tabular}{@{}rrr@{}}\toprule
+dB below peak & Unfloored weight, $\gamma=0.5$ & Raw weight, $\varepsilon=0.01$\\\midrule
+0 & 1 & 1\\
+10 & $0.3162$ & $0.3162$\\
+20 & $0.1$ & $0.1$\\
+40 & $0.01$ & $0.01$\\
+60 & $0.001$ & $0.01$\\\bottomrule
+\end{tabular}
+\end{center}
+Normalizing by $\bar r_n$ preserves ratios and gives
+\begin{equation}
+ \frac1{FT_n}\sum_{f,t}\omega_{nft}=1.
+ \label{eq:meanweight}
+\end{equation}
+For a two-bin example with raw weights $(1,0.01)$, normalized weights are
+approximately $(1.9802,0.019802)$. For equal standardized errors, the quiet bin
+contributes one hundredth of the peak bin's error cost.
+
+\subsection{What this weighting does and does not suppress}
+The weights are functions of the observed target, not the reconstruction. A
+model cannot lower its error weight by predicting a quieter output. They are
+held fixed with respect to the dictionary and inference parameters during a
+training example's optimization.
+
+This is relative weighting \emph{within each recording}. Adding the same dB
+offset to every target bin leaves the weights unchanged. An entirely quiet
+recording is still given a clip's contribution to the training average; if all
+its bins have equal dB values, its weights are uniform. An absolute dB rejection
+threshold is not implemented. The floor keeps low-energy detail from being
+entirely discarded, but does not restore equal weighting.
+
+Padding is excluded from the peak, weight mean, objective and coefficient
+updates. Weights do not depend on other recordings in the batch. Computing the
+exponential from $b-b^{\max}\leq0$ avoids exponentiating large absolute powers.
+Uniform mode sets every valid weight to one. A raw floor of one also makes power
+mode uniform.
+
+\section{The constrained learning objective}
+Write $\Omega_n=(\omega_{nft})$ and let $\odot$ denote elementwise multiplication.
+For elementwise sparsity, the finite inference target is
+\begin{equation}
+ \Phi_n(D,A)=\frac12\|\sqrt{\Omega_n}\odot(X_n-DA)\|_F^2
+             +\lambda\|A\|_1,
+ \qquad \|A\|_1=\sum_{m,t}|a_{nmt}|.
+ \label{eq:objective}
+\end{equation}
+The hard per-frame constraint is
+\begin{equation}
+ \boxed{\|a_{nt}\|_0\leq L\quad\text{for every valid frame }t.}
+ \label{eq:cap}
+\end{equation}
+It limits the number of nonzero participating coefficients; their magnitudes
+and signs are free. They do not have to sum to one. Zero frames or shrinkage can
+produce fewer than $L$ nonzeros. This is not an exactly-$L$ requirement.
+
+The graph learns parameters $\Theta$ by minimizing the batch objective
+\begin{equation}
+ \boxed{\Loss(\Theta)=\frac1B\sum_{n=1}^B
+  \frac1{T_n}\Phi_n\!\left(D,A^{\rm out}(X_n;\Theta)\right),}
+ \label{eq:trainloss}
+\end{equation}
+subject to normalized atoms and the cap enforced by construction. The division
+by $T_n$ and batch averaging match the script: every clip has equal weight,
+regardless of duration. The cap indicator need not be added as a numerical loss
+because every output code satisfies it.
+
+With $\lambda=0$ and a cap, the only sparsity requirement is cardinality. A
+positive $\lambda$ additionally penalizes coefficient magnitude. Without a cap,
+$\lambda>0$ promotes sparsity but gives no predetermined nonzero count. With
+both $\lambda=0$ and no cap, the graph is a dense reconstruction baseline.
+
+\paragraph{Finite inference versus ideal dictionary learning.}
+Classical nested learning would minimize
+$\sum_n T_n^{-1}\min_A\Phi_n(D,A)$, with the cap when present. The implemented
+loss substitutes a finite, piecewise differentiable inference computation
+and optional refit $A^{\rm out}$ for
+the inner optimizer. These objectives generally differ. Training optimizes the
+dictionary for the chosen graph and number of layers; it does not guarantee that
+the final codes solve the inner problem exactly.
+
+\section{Unrolling the inference computation}
+\subsection{Weighted residual update}
+For a fixed recording and dictionary, define the reconstruction term
+$f(A)=\tfrac12\|\sqrt\Omega\odot(X-DA)\|_F^2$. Its coefficient gradient is
+\begin{equation}
+ \boxed{\nabla_A f(A)=D^\top[\Omega\odot(DA-X)].}
+ \label{eq:agrad}
+\end{equation}
+The use of $\Omega$ here is essential. Weighting only the outer training loss
+while using an unweighted residual inside inference would define a different
+inference procedure.
+
+Starting from $A^{(0)}=0$, each layer computes
+\begin{align}
+ R^{(\ell)}&=X-DA^{(\ell)},\\
+ B^{(\ell)}&=A^{(\ell)}+
+       \eta_\ell D^\top[\Omega\odot R^{(\ell)}],\\
+ A^{(\ell+1)}&=\hard_L\!\left(\shrink_{\tau_\ell}(B^{(\ell)})\right),
+ \qquad \ell=0,\ldots,K-1.
+ \label{eq:unrolled}
+\end{align}
+Omit $\hard_L$ when no cap is requested. $\hard_L$ acts separately on every
+column, retaining its $L$ largest magnitudes and setting other entries to zero.
+The graph performs matrix products, weighted residuals, nonlinear shrinkage and
+hard support projection. The same $D$ appears in every layer and in the decoder.
+The provisional $A^{(K)}$ is either decoded directly or passed through the final
+refit to form $A^{\rm out}$ before decoding.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=8mm and 8mm,>={Latex},
+ box/.style={draw=MidnightBlue,rounded corners,align=center,minimum height=12mm,font=\small}]
+\node[box] (one) {$K$ inference layers\\start from zero};
+\node[box,right=of one] (last) {$A^{(K)}$\\provisional codes};
+\node[box,right=of last] (refit) {Optional final refit\\$A^{\rm out}$};
+\node[box,right=of refit] (out) {$D A^{\rm out}$\\reconstruction};
+\draw[->] (one)--(last);\draw[->] (last)--(refit);\draw[->] (refit)--(out);
+\end{tikzpicture}
+\caption{Codes are recomputed from zero for each recording. Backpropagation
+passes through the unrolled layers and the final reconstruction to learn atoms.}
+\end{figure}
+
+\subsection{A safe step size for the weighted problem}
+For frame $t$, let $W_t=\diag(\omega_{1t},\ldots,\omega_{Ft})$. The Hessian
+of its reconstruction term is
+\begin{equation}
+ \nabla^2_{a_t}f_t=D^\top W_tD.
+\end{equation}
+Therefore a Lipschitz bound in the coefficient Frobenius norm is
+\begin{equation}
+ \max_t\|D^\top W_tD\|_2
+ \leq \underbrace{\|D\|_2^2\max_{f,t}\omega_{ft}}_{\kappa(D,\Omega)}.
+ \label{eq:bound}
+\end{equation}
+The default step is $\eta_\ell=1/\kappa$ in every layer, separately for each
+recording. The implementation floors $\|D\|_2^2$ at $10^{-6}$ before multiplying
+by the maximum weight. This avoids an invalid divisor in degenerate numerical
+cases. A largest singular value computes $\|D\|_2$.
+
+The weight normalization matters: mean-one weights can exceed one. Reusing the
+unweighted step bound without the $\max\omega$ factor would not provide the
+stated weighted stability bound. Uniform weighting gives the familiar
+$\eta=1/\|D\|_2^2$.
+
+\subsection{Optional learned inference parameters}
+With \texttt{--learn-inference}, each layer learns
+\begin{equation}
+ \eta_\ell=\frac{\sigmoid(s_\ell)}{\kappa},\qquad
+ \tau_\ell=\eta_\ell\lambda\softplus(q_\ell).
+ \label{eq:learninference}
+\end{equation}
+The step fraction starts at $0.95$ and the threshold multiplier at one. Without
+that flag, the fraction and multiplier are both one. With $\lambda=0$, no unused
+threshold parameters are created. The atoms are learned in either case.
+
+Learning threshold multipliers changes the inference rule relative to the
+fixed-$\lambda$ optimization problem. The original convex-ISTA interpretation
+does not automatically apply to that learned network, although the atom cap is
+still enforced at every layer. This is a tied-dictionary unrolling, rather than
+an unrestricted learned analysis/decoder pair. Learned sparse inference has a
+broader literature, including LISTA \cite{gregor}.
+
+\section{Why thresholding followed by top-L is appropriate}
+\subsection{Soft thresholding}
+For one scalar, the minimizer of
+$\tfrac12(z-b)^2+\tau|z|$ is
+\begin{equation}
+ \shrink_\tau(b)=\operatorname{sign}(b)\max(|b|-\tau,0)
+ =\relu(b-\tau)-\relu(-b-\tau).
+\end{equation}
+This produces exactly zero activations. It does not merely make weights small.
+For uncapped coefficients and $\tau=\eta\lambda$, the residual step followed by
+this operator is the proximal-gradient/ISTA update; see \cite{beck} for the
+shrinkage-thresholding framework. The current graph has no momentum term and is
+not FISTA.
+
+\subsection{Combining an L1 penalty with a cardinality constraint}
+For a candidate coefficient vector $b$, consider
+\begin{equation}
+ \min_{z:\|z\|_0\leq L}\frac12\|z-b\|_2^2+\tau\|z\|_1.
+ \label{eq:proxproblem}
+\end{equation}
+If coordinate $j$ is allowed to be active, its best value is
+$z_j=\shrink_\tau(b_j)$. Relative to keeping $z_j=0$, the cost reduction is
+\begin{equation}
+ \Delta_j=\frac12\bigl(\max(|b_j|-\tau,0)\bigr)^2.
+\end{equation}
+Thus the optimal support retains at most $L$ coordinates with the largest
+positive $\Delta_j$. Ranking these reductions is equivalent to ranking the
+magnitudes of the soft-thresholded coefficients. Consequently,
+\begin{equation}
+ \boxed{\arg\min_{\|z\|_0\leq L}
+ \left[\frac12\|z-b\|_2^2+\tau\|z\|_1\right]
+ \ni \hard_L(\shrink_\tau(b)).}
+ \label{eq:proxidentity}
+\end{equation}
+Ties may yield multiple minimizers; the implementation chooses one top-$L$
+support. Selected entries that were thresholded to zero remain zero. Therefore
+the result has \emph{at most} $L$ nonzeros, not necessarily exactly $L$.
+
+With $\lambda=0$, $\tau=0$ and \eqref{eq:unrolled} becomes weighted iterative
+hard thresholding. IHT is an established sparse-recovery approach \cite{blumensath}.
+The hard constraint makes the inference problem nonconvex. Recovery guarantees
+from compressed sensing require assumptions that have not been established for
+this learned audio dictionary; no global-optimum or unique-code guarantee is
+claimed here.
+
+\subsection{Support changes and differentiation}
+The set of participating atoms is inferred from residual-based candidate
+coefficients, not predicted by a separate class selector. An atom inactive in
+one layer can enter a later layer after the residual changes.
+
+Away from threshold boundaries and top-$L$ ties, let $m_j=1$ if coordinate $j$
+is retained and $|b_j|>\tau$, and zero otherwise. The local derivatives are
+\begin{equation}
+ \frac{\partial z_j}{\partial b_i}=m_j\mathbb1\{i=j\},\qquad
+ \frac{\partial z_j}{\partial\tau}=-m_j\operatorname{sign}(b_j).
+\end{equation}
+Gradients flow through retained values, not through the discrete index decisions.
+The implementation uses ordinary autodiff through this piecewise graph, with
+no straight-through selection estimator. At kinks/ties a particular computational
+branch or subgradient is used. Sparse inference can still have local traps and
+poorly utilized atoms; an exact budget alone does not ensure a useful dictionary.
+
+\section{The final coefficient-refit stage}
+\subsection{Gather only the participating atoms}
+Refitting is enabled by \texttt{--coefficient-refit}. It requires a per-frame
+cap, elementwise sparsity, and $\lambda=0$ in the current implementation.
+It runs once after all $K$ inference steps, not after every step.
+
+For frame $t$, set $a=a_t^{(K)}$ and let $S=\supp(a)$. Gather the columns
+$D_S\in\R^{F\times s}$ and values $a_S\in\R^s$, where $s=|S|\leq L$.
+With $W_t=\diag(\omega_{1t},\ldots,\omega_{Ft})$, compute
+\begin{align}
+ r&=x_t-D_Sa_S,\\
+ G&=D_S^\top W_tD_S,\qquad h=D_S^\top W_t r.
+\end{align}
+The implementation gathers $L$ slots for fixed tensor shapes, but zeroes the
+design columns corresponding to truly zero coefficients. Such slots cannot be
+activated by a refit. Padded frames also have zero support and zero output.
+
+\subsection{Damped least-squares correction}
+For a fixed positive damping $\rho$ (default $10^{-6}$), solve
+\begin{equation}
+ \boxed{(G+\rho I)\delta=h,\qquad q=a_S+\delta.}
+ \label{eq:refit}
+\end{equation}
+This is the solution of
+\begin{equation}
+ \min_\delta\frac12\|W_t^{1/2}(r-D_S\delta)\|_2^2
+                 +\frac\rho2\|\delta\|_2^2.
+\end{equation}
+The damping penalizes the \emph{correction}, not the coefficients themselves.
+It is not the L1 sparsity penalty $\lambda\|A\|_1$. With small damping and a
+well-conditioned selected dictionary, the result approaches an ordinary weighted
+least-squares fit on that support.
+
+Equivalently, if $b=D_S^\top W_t x_t$ and $C=G+\rho I$,
+\begin{equation}
+ \boxed{q=C^{-1}(b+\rho a_S).}
+ \label{eq:refitclosed}
+\end{equation}
+The code does not form an explicit matrix inverse: it uses a Cholesky factor
+and triangular solves in float64 on CPU. Positive damping keeps the solve
+well-defined even with duplicate atoms or zero target weights.
+
+\subsection{Error check and scatter back}
+Let $E_{\rm old}=\|W_t^{1/2}r\|_2^2$. For the exact correction,
+\begin{equation}
+ E_{\rm new}-E_{\rm old}
+ =-\delta^\top G\delta-2\rho\|\delta\|_2^2\leq0.
+\end{equation}
+After casting proposed coefficients back to the model dtype, the code accepts
+them only if
+\begin{equation}
+ E_{\rm new}<E_{\rm old}-10^{-7}\max(E_{\rm old},1).
+ \label{eq:accept}
+\end{equation}
+Otherwise it keeps the original values. Accepted values are scattered back into
+the original $M$-dimensional vector; all other entries remain zero. Therefore
+\begin{equation}
+ \supp(a_t^{\rm out})\subseteq\supp(a_t^{(K)}),\qquad
+ \|a_t^{\rm out}\|_0\leq L,\qquad \widehat x_t=D a_t^{\rm out}.
+\end{equation}
+A positive L1 penalty is rejected with refitting because reducing reconstruction
+error does not necessarily reduce that regularized total objective.
+
+For memory control, batched frames are processed in chunks of 512. The final
+chunk may be shorter; this is only an implementation partition and must not
+change the mathematics. TensorArray shape inference is disabled for this
+variable-length final chunk. Both eager validation and compiled training use the
+same refit function.
+
+\subsection{Backpropagation through the accepted solve}
+Fix the support and acceptance branch locally. For $q$ from
+\eqref{eq:refitclosed}, let $u$ be an arbitrary upstream coefficient gradient and
+solve $C^\top v=u$. The differential through the solve is
+\begin{equation}
+ d\Loss=v^\top\bigl(db+\rho\,da_S-(dG)q\bigr).
+\end{equation}
+Consequently, the gradient to the provisional selected values is
+\begin{equation}
+ \boxed{\nabla_{a_S}\Loss=\rho C^{-\top}u=\rho v.}
+\end{equation}
+It can become weak as damping approaches zero: an exact unregularized
+least-squares solution on a fixed support no longer depends on the initial
+coefficient values. The remaining direct dependence on selected atoms is still
+present. The refit-only gradient to $D_S$ is
+\begin{equation}
+ \boxed{\nabla_{D_S}^{\rm via\,q}\Loss
+ =[W_t(x_t-D_Sq)]v^\top-(W_tD_Sv)q^\top.}
+ \label{eq:refitback}
+\end{equation}
+The decoder adds its own direct dictionary gradient. Thus training with refitting
+still learns dictionary atoms through continuous computations; the graph is not
+detached at the solve. The support indices and the acceptance predicate have no
+gradient. If the proposed correction is rejected, the gradient follows the
+original coefficients instead.
+
+\section{How the atoms learn through the graph}
+\subsection{Normalized learned parameters}
+The raw parameter matrix $V\in\R^{F\times M}$ is trainable. Its columns define
+\begin{equation}
+ d_m=\frac{v_m}{\|v_m\|_2},\qquad D=D(V).
+ \label{eq:atomnorm}
+\end{equation}
+The implementation uses an epsilon safeguard near zero. In the ordinary
+nondegenerate regime every atom has unit norm. This prevents a dictionary from
+reducing an L1 penalty merely by increasing atom norms and shrinking codes. The
+atoms and signed coefficients may contain positive and negative values; this
+model is not nonnegative matrix factorization.
+
+\subsection{Direct reconstruction and indirect inference paths}
+For one recording, set $\widehat A=A^{\rm out}(X;D)$ and
+$E=\Omega\odot(D\widehat A-X)$. Treating the code as fixed, the direct dictionary
+gradient is
+\begin{equation}
+ G_D^{\rm direct}=\frac1T E\widehat A^\top.
+\end{equation}
+For an elementwise L1 penalty, an upstream code subgradient is
+\begin{equation}
+ G_A=\frac1T\left[D^\top E+\lambda\operatorname{sign}(\widehat A)\right],
+\end{equation}
+using the chosen zero subgradient at zero entries. For the unrolled graph, the
+total local derivative is
+\begin{equation}
+ \boxed{\nabla_D\Loss_n=G_D^{\rm direct}
+       +J_{\widehat A}(D)^*[G_A].}
+ \label{eq:fullgradient}
+\end{equation}
+Here $J^*$ denotes the adjoint Jacobian action, computed by backpropagation.
+It includes $D$ in $DA^{(\ell)}$, in $D^\top$ analysis, in the step bound, and
+in the refit matrices/solve when enabled.
+Codes are not detached. A change to an atom therefore changes both the
+reconstructed features and how the graph infers their coefficients.
+
+The target weight map and training normalization do not depend on $D$. They are
+fixed functions/constants of the observed data for this derivative. This makes
+the weighted residual term explicit without a separate learned weight predictor.
+
+Away from degeneracy, the raw-atom gradient is
+\begin{equation}
+ \nabla_{v_m}\Loss=
+ \frac1{\|v_m\|_2}(I-d_md_m^\top)\nabla_{d_m}\Loss.
+\end{equation}
+It projects the gradient onto directions that change atom orientation rather
+than its irrelevant positive scale.
+
+\subsection{Differentiating the spectral step bound}
+For a simple largest singular value $\sigma_1$ with singular vectors $u_1,v_1$,
+and with $w_{\max}=\max_{f,t}\omega_{ft}$ fixed,
+\begin{equation}
+ \nabla_D\kappa=2w_{\max}\sigma_1u_1v_1^\top,\qquad
+ \nabla_D\eta_\ell=-\frac{p_\ell}{\kappa^2}\nabla_D\kappa,
+\end{equation}
+where $p_\ell=1$ or $\sigmoid(s_\ell)$. Numerical floors and repeated singular
+values require the implementation's branch/subgradient conventions. TensorFlow
+differentiates this bound in the current graph; it is not stopped manually.
+
+This coupling means even an atom with no direct reconstruction contribution
+can sometimes affect the step size. Conversely, unused atoms are not guaranteed
+to receive a useful gradient. No atom-utilization balancing penalty is currently
+implemented. Permutations and paired sign changes of atoms/codes leave a
+reconstruction unchanged, so atom semantics are not uniquely identifiable.
+
+\section{Optional recording-wide group sparsity}
+The script also supports \texttt{--sparsity-structure atom}. It replaces
+$\|A\|_1$ with
+\begin{equation}
+ \|A\|_{2,1}=\sum_{m=1}^M\|A_{m,:}\|_2.
+\end{equation}
+Its proximal step is rowwise group shrinkage:
+\begin{equation}
+ A_{m,:}^{(\ell+1)}=B_{m,:}^{(\ell)}
+ \max\!\left(1-\frac{\tau_\ell}{\|B_{m,:}^{(\ell)}\|_2},0\right),
+\end{equation}
+with a zero-row numerical safeguard. This promotes a small set of atom rows for
+the recording as a whole. It does not impose a hard per-frame budget and cannot
+be combined with \texttt{--max-active-atoms} in the current implementation.
+
+Dividing the group penalty by $T$ matches the training convention, but its
+duration dependence differs from an entrywise L1 sum. The two structures should
+not be assumed to have equal sparsity pressure at equal $\lambda$. The current
+requested experiment uses elementwise coefficients with a hard cap, not group
+sparsity.
+
+\section{Reading the training metrics}
+For one recording define
+\begin{align}
+ \operatorname{WMSE}_n&=\frac1{F T_n}\sum_{f,t}\omega_{nft}
+                   (\widehat x_{nft}-x_{nft})^2,\\
+ \operatorname{MSE}_n&=\frac1{F T_n}\sum_{f,t}(\widehat x_{nft}-x_{nft})^2.
+\end{align}
+The logs average these values over clips. Because weights have valid-bin mean
+one, WMSE is also $\sum r e^2/\sum r$ for that clip. The weighted reconstruction
+energy is $\tfrac F2\operatorname{WMSE}_n$. Thus
+\begin{equation}
+ \operatorname{objective}=\frac F2\operatorname{WMSE}
+       +\lambda\,\operatorname{mean}_n\!\left[\|A_n\|_1/T_n\right]
+ \label{eq:metrics}
+\end{equation}
+for the elementwise penalty. With $F=128$ and $\lambda=0$, objective is exactly
+$64\times\operatorname{WMSE}$, up to rounding.
+
+\begin{center}
+\begin{tabular}{@{}p{.28\linewidth}p{.66\linewidth}@{}}\toprule
+Metric & Interpretation\\\midrule
+\texttt{weighted MSE} & Mean weighted squared error in normalized log-mel units.\\
+\texttt{unweighted MSE} & Mean ordinary squared error, retained to show errors in quiet bins too.\\
+\texttt{active/frame} & Per-clip mean nonzeros per valid frame, then averaged over clips.\\
+\texttt{max/frame} & Maximum nonzeros over every valid frame in the validation set. With a cap it must be $\leq L$.\\
+\texttt{active atoms/clip} & Per-clip size of the union of active atoms across its frames, then averaged over clips.\\
+\texttt{best} & Epoch with lowest validation total objective, not necessarily lowest unweighted MSE.\\\bottomrule
+\end{tabular}
+\end{center}
+All 256 atoms may participate somewhere in a clip even when each frame uses at
+most 16. The per-frame constraint and the recording-wide union measure different
+things. A floor or stronger sparsity budget may trade unweighted error against
+weighted error. Validation objectives from different weighting definitions are
+not directly interchangeable; compare models under a common evaluation metric.
+
+As an illustration from the earlier uniform-weight run, MSE $0.006291$ implies
+reconstruction energy $64\times0.006291\approx0.402624$. An objective $2.852955$
+then contains about $2.450331$ of weighted coefficient penalty. This arithmetic
+does not describe a new weighted/$\lambda=0$ run, whose metric definition and
+penalty setting differ.
+
+\section{Implementation, datasets, and reproducibility}
+\subsection{Objects and trainable parameters}
+The standalone implementation is in \texttt{clip\_classifier/sparse\_coding.py}.
+
+\begin{center}\small
+\begin{tabular}{@{}ll@{}}\toprule
+Implementation object & Mathematical role\\\midrule
+\texttt{SparseCodingGraph.raw\_dictionary} & Trainable raw atoms $V$\\
+\texttt{dictionary()} & Normalized dictionary $D$\\
+\texttt{reconstruction\_weights()} & Target weight map $\Omega$\\
+\texttt{shrink()} & Thresholding and optional hard cap\\
+\texttt{refit\_coefficients()} & Support-preserving damped solve\\
+\texttt{reconstruction\_metrics()} & Loss reduction and metrics\\\bottomrule
+\end{tabular}
+\end{center}
+
+The base trainable parameter count is $FM$. Optional learned inference adds $K$
+step parameters and, if $\lambda>0$, $K$ threshold parameters. Coefficients and
+target weight maps are not persistent trainable matrices. The default call below
+learns atoms with fixed inference fractions/threshold rules; it does not enable
+\texttt{--learn-inference}. Refitting adds no trainable parameters; its damping
+is a fixed scalar hyperparameter.
+
+\subsection{Data use and saved artifacts}
+Weak, strong, synthetic and unlabeled datasets can be used as audio sources.
+TSV metadata is read only for filenames; labels and event times are ignored.
+Repeated sources can be combined with paired directory/metadata options, or WAV
+directories scanned without metadata. Missing files and deduplication are
+reported. Validation paths and recognized source-video groups are excluded
+from training. Normalization uses training audio only, and the existing shared
+feature cache is reused.
+
+The run stores configuration, split manifest, normalization statistics, history,
+best metrics, and best/latest Keras checkpoints. Resume restores model and
+optimizer state and keeps the original inference, cap and weighting settings.
+Changing weighting, the cap, or the training refit setting requires a new run
+under the current CLI. Old checkpoints load with refitting disabled unless
+their saved configuration explicitly enables it. A reconstruction-only refit
+override can be applied without modifying an old checkpoint.
+\texttt{dictionary\_last.npz} is a convenience atom snapshot; the checkpoint is
+authoritative.
+
+\texttt{reconstruct\_sparse\_coding.py} exports features, codes and atoms for a
+recording. With exported layout $C\in\R^{T\times M}$ and $D\in\R^{F\times M}$,
+\begin{equation}
+ \widehat X_{\rm exported}=CD^\top\in\R^{T\times F}.
+\end{equation}
+Exports include normalized and dB reconstructions, mean/std, target reconstruction
+weights, the cap, refit setting and damping. They are feature reconstructions, not synthesized waveforms
+or separated audio sources.
+
+\texttt{evaluate\_sparse\_coding.py} compares unrefitted inference with final
+refitting over every frame of every recording in the saved validation split.
+It freezes the dictionary, verifies support preservation, and saves separate
+metrics without overwriting checkpoints. Earlier improvements on eight clips
+were diagnostic sample results, not full-validation scores. That earlier
+checkpoint was subsequently deleted, so no complete validation comparison for
+that deleted run is claimed here.
+
+\subsection{Current local experiment}
+From the repository folder on the Mac:
+use a new/empty output directory. With these settings $M=256$, $K=10$, $L=16$,
+$\lambda=0$, $\gamma=0.5$, $\varepsilon=0.01$ and refit damping $\rho=10^{-6}$.
+The command combines weak and strongly labelled audio; all labels are ignored.
+This is a user-selected
+starting experiment, not a tuned performance claim. The command keeps default
+batch size 20, learning rate 0.001, patience 20, seed 42, and elementwise sparsity.
+\begin{minipage}{\linewidth}
+\begin{lstlisting}
+.venv-clip/bin/python train_sparse_coding.py \
+  --audio-dir ../data/desed_2022/audio/train/weak \
+  --metadata ../data/desed_2022/metadata/train/weak.tsv \
+  --audio-dir ../data/desed_2022/audio/train/strong_label_real \
+  --metadata ../data/desed_2022/downloads/audioset_strong.tsv \
+  --validation-audio-dir ../data/desed_2022/audio/validation \
+  --validation-metadata ../data/desed_2022/metadata/validation/validation.tsv \
+  --atoms 256 \
+  --iterations 10 \
+  --max-active-atoms 16 \
+  --sparsity-weight 0 \
+  --coefficient-refit \
+  --refit-ridge 0.000001 \
+  --reconstruction-weighting power \
+  --power-weight-exponent 0.5 \
+  --min-reconstruction-weight 0.01 \
+  --epochs 500 \
+  --output-dir outputs/sparse-coding-weak-strong-mac-L16-weighted-refit-001
+\end{lstlisting}
+\end{minipage}
+\section{Verification and open experimental questions}
+Functional checks cover known one-step solutions, signed top-$L$ retention,
+coefficient/group shrinkage, fixed-inference objective reduction, finite atom and
+inference gradients, padding and batch independence, unit atom norms,
+serialization, legacy uniform settings, label-free data loading, and
+training/resume/export. Weighting checks distinguish original dB from standardized
+values and verify that equal quiet-bin errors receive less cost. The
+weighted-step equation is checked against an identity-dictionary example.
+
+Refit checks additionally cover improvement without support expansion,
+rank-deficient supports, finite gradients through the damped solve, checkpoint
+compatibility, eager/compiled equivalence, and partial final chunks. A real
+validation batch of shape $[20,417,128]$ was replayed in both execution modes
+after correcting the variable-chunk shape handling. These are execution and
+mathematical checks, not a claim about a new full training run's accuracy.
+
+These checks do not establish that the learned atoms represent useful acoustic
+structures or that weighting improves downstream performance. Experiments
+should vary $L$, $M$, $K$, the power exponent and the floor, inspecting weighted
+and unweighted errors together. Atom utilization, correlations, and signed
+coefficient patterns should be examined across held-out recordings.
+
+For a mathematical gradient check, compare autodiff with finite differences at
+parameters away from support ties, threshold crossings and repeated top singular
+values. In that regime the hard-support graph is locally smooth. Near a support
+switch, finite differences may cross different computational branches and need
+not match the derivative of a single selected branch.
+
+A double-precision check with $F=4$, $M=5$, $T=4$, $K=3$, $L=2$ and
+$\lambda=0$, with refitting disabled, compared the total raw-atom gradient of the weighted capped graph
+against centered finite differences with step $10^{-5}$. The maximum absolute
+discrepancy was below $4\times10^{-11}$. A separate five-coordinate example
+checked \eqref{eq:proxidentity} against exhaustive enumeration of all supports
+of size at most two. These checks cover particular numerical cases, not all
+support configurations.
+
+\begin{thebibliography}{9}
+\bibitem{beck} A. Beck and M. Teboulle.
+\emph{A Fast Iterative Shrinkage-Thresholding Algorithm for Linear Inverse Problems}.
+SIAM Journal on Imaging Sciences, 2(1), 183--202, 2009.
+\url{https://doi.org/10.1137/080716542}.
+\bibitem{blumensath} T. Blumensath and M. E. Davies.
+\emph{Iterative Hard Thresholding for Compressed Sensing}.
+Applied and Computational Harmonic Analysis, 27(3), 265--274, 2009.
+\url{https://arxiv.org/abs/0805.0510}.
+\bibitem{gregor} K. Gregor and Y. LeCun.
+\emph{Learning Fast Approximations of Sparse Coding}. ICML, 2010.
+\url{https://icml.cc/2010/papers/449.pdf}.
+\end{thebibliography}
+\end{document}
