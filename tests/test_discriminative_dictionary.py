@@ -58,5 +58,24 @@ class DiscriminativeDictionaryTests(unittest.TestCase):
         self.assertAlmostEqual(float(metrics['bce']),float(expected),places=6)
         self.assertTrue(np.isfinite(float(metrics['objective'])))
 
+    def test_merge_strong_sources_preserves_timing_and_excludes_overlap(self):
+        from train_discriminative_dictionary import merge_strong_sources
+        from unittest.mock import patch
+        event=dict(onset=.1,offset=.5,label='Speech')
+        def record(name):
+            return dict(filename=name+'.wav',path='/audio/'+name+'.wav',events=[event],target=[1.])
+        with tempfile.TemporaryDirectory() as directory:
+            with patch('train_discriminative_dictionary.read_strong_manifest',side_effect=[
+                    ([record('real'),record('validation')],[]),
+                    ([record('synthetic'),record('real')],['missing.wav'])]):
+                records,reports=merge_strong_sources([
+                    ('real','real.tsv',directory),('synthetic','synthetic.tsv',directory)],
+                    [record('validation')])
+        self.assertEqual([r['filename'] for r in records],['real.wav','synthetic.wav'])
+        self.assertEqual(records[1]['events'],[event])
+        self.assertEqual(reports[0]['validation_overlap'],1)
+        self.assertEqual(reports[1]['duplicates'],1)
+        self.assertEqual(reports[1]['missing'],1)
+
 
 if __name__=='__main__': unittest.main()

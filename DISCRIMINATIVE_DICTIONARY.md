@@ -98,3 +98,14 @@ background maximum means at least one frame has high no-event probability;
 it does not mean the entire recording contains no event. Checkpoints include
 all dictionary and calibration parameters. Optional coefficient refit has the
 same constraints as reconstruction training: hard cap and lambda zero.
+
+## Add synthetic strong recordings
+
+Pass `--include-synthetic` to append synthetic strong data. Default paths are
+`../data/desed_2022/dcase_synth/audio/train/synthetic21_train/soundscapes`
+and `../data/desed_2022/dcase_synth/metadata/train/synthetic21_train/soundscapes.tsv`.
+Override with `--synthetic-audio-dir` and `--synthetic-metadata` as needed.
+The archive must be extracted first. Temporal labels are retained, real data
+wins duplicates, and both sources exclude validation videos and paths.
+Normalization is computed over the combined training set. `split.json` stores
+source membership and inclusion/missing/overlap counts.

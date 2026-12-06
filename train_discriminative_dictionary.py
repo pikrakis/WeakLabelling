@@ -10,10 +10,39 @@ from clip_classifier.data import (LABELS, FEATURE_CONFIG, read_strong_manifest, 
 from clip_classifier.discriminative_dictionary import build_discriminative_dictionary, supervised_objective
 
 
+def merge_strong_sources(sources, validation):
+    """Keep temporal annotations; reserve validation videos and deduplicate paths."""
+    reserved = {recording_key(r) for r in validation}
+    paths = {r['path'] for r in validation}
+    seen, seen_paths, merged, reports = set(), set(), [], []
+    for name, metadata, audio_dir in sources:
+        if not Path(audio_dir).is_dir():
+            raise ValueError(f'{name} audio directory is missing: {audio_dir}. Extract the dataset first.')
+        records, missing = read_strong_manifest(metadata, audio_dir)
+        report = dict(source=name, available=len(records), missing=len(missing),
+                      included=0, validation_overlap=0, duplicates=0)
+        for record in records:
+            if recording_key(record) in reserved or record['path'] in paths:
+                report['validation_overlap'] += 1
+            elif record['filename'] in seen or record['path'] in seen_paths:
+                report['duplicates'] += 1
+            else:
+                merged.append(dict(record, source=name))
+                seen.add(record['filename']); seen_paths.add(record['path'])
+                report['included'] += 1
+        if not report['included']:
+            raise ValueError(f'{name} contributes no usable training recordings: {report}')
+        reports.append(report)
+    return merged, reports
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     for key in ('audio-dir', 'metadata', 'validation-audio-dir', 'validation-metadata', 'output-dir'):
         p.add_argument('--'+key, type=Path, required=True)
+    p.add_argument('--include-synthetic', action='store_true')
+    p.add_argument('--synthetic-audio-dir', type=Path, default=Path('../data/desed_2022/dcase_synth/audio/train/synthetic21_train/soundscapes'))
+    p.add_argument('--synthetic-metadata', type=Path, default=Path('../data/desed_2022/dcase_synth/metadata/train/synthetic21_train/soundscapes.tsv'))
     p.add_argument('--feature-cache-dir', type=Path, default=DEFAULT_FEATURE_CACHE)
     for key, default in [('atoms-per-class',32), ('background-atoms',32), ('iterations',10),
                          ('batch-size',20), ('epochs',250), ('patience',20), ('seed',42)]:
@@ -37,19 +66,24 @@ def main(argv=None):
     if a.output_dir.exists() and any(a.output_dir.iterdir()):
         p.error('Use a new empty output directory; this script does not resume runs')
     tf.keras.utils.set_random_seed(a.seed)
-    train, missing = read_strong_manifest(a.metadata,a.audio_dir)
     val, missing_val = read_strong_manifest(a.validation_metadata,a.validation_audio_dir)
-    reserved = {recording_key(r) for r in val}
-    paths = {r['path'] for r in val}
-    train = [r for r in train if recording_key(r) not in reserved and r['path'] not in paths]
+    sources = [('strong_real', a.metadata, a.audio_dir)]
+    if a.include_synthetic:
+        sources.append(('synthetic', a.synthetic_metadata, a.synthetic_audio_dir))
+    try:
+        train, source_reports = merge_strong_sources(sources, val)
+    except (ValueError, OSError) as exc:
+        p.error(str(exc))
     if not train or not val: p.error('Need nonempty disjoint strong training and validation sets')
-    print(f'Strong supervision: {len(train)} train / {len(val)} validation; missing {len(missing)}/{len(missing_val)}',flush=True)
+    print(f'Strong supervision: {len(train)} train / {len(val)} validation; missing validation={len(missing_val)}',flush=True)
+    for report in source_reports:
+        print(f'Training source: {report}', flush=True)
     a.output_dir.mkdir(parents=True,exist_ok=True)
     config = {k:str(v) if isinstance(v,Path) else v for k,v in vars(a).items()}
     config.update(labels=list(LABELS)+['Background'], feature_config=FEATURE_CONFIG,
                   mode='discriminative-dictionary-v1', atom_order='class-major, then background')
     (a.output_dir/'config.json').write_text(json.dumps(config,indent=2))
-    (a.output_dir/'split.json').write_text(json.dumps(dict(train=train,validation=val),indent=2))
+    (a.output_dir/'split.json').write_text(json.dumps(dict(train=train,validation=val,source_reports=source_reports),indent=2))
     mean,std = training_statistics(train,a.feature_cache_dir)
     np.savez(a.output_dir/'normalization.npz',mean=mean,std=std)
     model = build_discriminative_dictionary(len(LABELS),a.atoms_per_class,a.background_atoms,
