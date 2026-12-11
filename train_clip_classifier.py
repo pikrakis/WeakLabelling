@@ -117,7 +117,8 @@ def main():
     parser.add_argument('--query-aggregation', choices=['concat', 'sum', 'dictionary'], default='concat',
                         help='Concatenate contexts, sum scores, or select shared queries per recording/class')
     parser.add_argument('--pooling', choices=['attention', 'selected_sequence'], default='attention')
-    parser.add_argument('--selection-threshold', type=float, default=0.5)
+    parser.add_argument('--selection-threshold', type=float, default=0.5,
+                        help='Initial learnable per-class selection threshold')
     parser.add_argument('--selection-hidden-units', type=int, default=128)
     parser.add_argument('--selection-continuity-weight', type=float, default=0.0,
                         help='L1 adjacent sigmoid-score penalty for selected_sequence pooling')

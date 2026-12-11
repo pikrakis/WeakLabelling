@@ -379,7 +379,7 @@ class SelectedSequenceHead(tf.keras.layers.Layer):
     Empty selections have zero state and produce only the class bias.
     """
     def __init__(self, classes, hidden_units=128, selection_threshold=0.5,
-                 continuity_weight=0.0, normalize_queries=False, **kwargs):
+                 continuity_weight=0.0, normalize_queries=False, learnable_threshold=False, **kwargs):
         super().__init__(**kwargs)
         if classes < 1 or hidden_units < 1:
             raise ValueError('classes and hidden_units must be positive')
@@ -389,6 +389,7 @@ class SelectedSequenceHead(tf.keras.layers.Layer):
             raise ValueError('continuity_weight must be finite and nonnegative')
         self.classes, self.hidden_units = classes, hidden_units
         self.selection_threshold = selection_threshold
+        self.learnable_threshold = learnable_threshold
         self.continuity_weight = continuity_weight
         self.normalize_queries = normalize_queries
         # Interface used by the existing training diagnostics.
@@ -399,11 +400,23 @@ class SelectedSequenceHead(tf.keras.layers.Layer):
     def build(self, input_shape):
         dimension = input_shape[0][-1]
         self.queries = self.add_weight(name='queries', shape=(self.classes, dimension), initializer='glorot_uniform')
-        self.selection_bias = self.add_weight(name='selection_bias', shape=(self.classes,), initializer='zeros')
+        if self.learnable_threshold:
+            initial_logit = math.log(self.selection_threshold / (1 - self.selection_threshold))
+            self.threshold_logits = self.add_weight(name='threshold_logits', shape=(self.classes,),
+                initializer=tf.keras.initializers.Constant(initial_logit))
+        else:
+            self.selection_bias = self.add_weight(name='selection_bias', shape=(self.classes,), initializer='zeros')
         self.classifiers = self.add_weight(name='classifiers', shape=(self.classes, self.hidden_units), initializer='glorot_uniform')
         self.bias = self.add_weight(name='bias', shape=(self.classes,), initializer='zeros')
         self.cell.build((None, dimension))
         super().build(input_shape)
+
+    @property
+    def selection_thresholds(self):
+        """Current probability threshold for each class, including legacy heads."""
+        if self.learnable_threshold:
+            return tf.sigmoid(self.threshold_logits)
+        return tf.fill([self.classes], tf.cast(self.selection_threshold, self.compute_dtype))
 
     @staticmethod
     def continuity_penalty(probabilities, valid):
@@ -423,9 +436,15 @@ class SelectedSequenceHead(tf.keras.layers.Layer):
         features, valid = inputs
         queries = tf.math.l2_normalize(self.queries, axis=-1) if self.normalize_queries else self.queries
         scores = tf.einsum('btd,cd->btc', features, queries) / tf.sqrt(tf.cast(tf.shape(features)[-1], features.dtype))
-        probabilities = tf.where(valid[..., None], tf.sigmoid(scores + self.selection_bias), tf.zeros_like(scores))
-        hard = tf.cast(probabilities > self.selection_threshold, features.dtype)
-        gates = probabilities + tf.stop_gradient(hard - probabilities)
+        if self.learnable_threshold:
+            probabilities = tf.where(valid[..., None], tf.sigmoid(scores), tf.zeros_like(scores))
+            hard = tf.cast((scores > self.threshold_logits) & valid[..., None], features.dtype)
+            surrogate = tf.where(valid[..., None], tf.sigmoid(scores - self.threshold_logits), tf.zeros_like(scores))
+        else:
+            probabilities = tf.where(valid[..., None], tf.sigmoid(scores + self.selection_bias), tf.zeros_like(scores))
+            hard = tf.cast(probabilities > self.selection_threshold, features.dtype)
+            surrogate = probabilities
+        gates = surrogate + tf.stop_gradient(hard - surrogate)
         batch = tf.shape(features)[0]
         state = tf.zeros([batch * self.classes, self.hidden_units], features.dtype)
 
@@ -446,7 +465,7 @@ class SelectedSequenceHead(tf.keras.layers.Layer):
     def get_config(self):
         return dict(super().get_config(), classes=self.classes, hidden_units=self.hidden_units,
                     selection_threshold=self.selection_threshold, continuity_weight=self.continuity_weight,
-                    normalize_queries=self.normalize_queries)
+                    normalize_queries=self.normalize_queries, learnable_threshold=self.learnable_threshold)
 
 
 @tf.keras.utils.register_keras_serializable(package='ClipClassifier')
@@ -592,7 +611,7 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
         logits, weights = SelectedSequenceHead(
             attention_classes, hidden_units=selection_hidden_units,
             selection_threshold=selection_threshold, continuity_weight=selection_continuity_weight,
-            normalize_queries=normalize_queries, name='class_attention')([hidden, valid])
+            normalize_queries=normalize_queries, learnable_threshold=True, name='class_attention')([hidden, valid])
     else:
         logits, weights = ClassAttentionPooling(attention_classes, queries_per_class=queries_per_class,
                                                query_aggregation=query_aggregation,

@@ -22,6 +22,17 @@ class SelectedSequenceTests(unittest.TestCase):
         h.selection_bias.assign([-100., -100.])
         np.testing.assert_allclose(h([x, v])[0], h.bias[None], atol=1e-6)
 
+    def test_learned_threshold_changes_selection(self):
+        h = SelectedSequenceHead(1, hidden_units=3, selection_threshold=.8, learnable_threshold=True)
+        x = tf.constant([[[1., 0.]]]); v = tf.constant([[True]])
+        h([x, v]); h.queries.assign([[1., 0.]])
+        np.testing.assert_allclose(h.selection_thresholds, [.8], atol=1e-6)
+        np.testing.assert_allclose(h([x, v])[0], h.bias[None], atol=1e-6)
+        h.threshold_logits.assign([-2.])
+        state, _ = h.cell(x[:, 0], [tf.zeros([1, 3])])
+        expected = tf.reduce_sum(state * h.classifiers[0], axis=-1) + h.bias[0]
+        np.testing.assert_allclose(h([x, v])[0][:, 0], expected, atol=1e-6)
+
     def test_gradient_continuity_save_and_dynamic(self):
         tf.keras.utils.set_random_seed(12)
         model, inspector = build_models(features=4, classes=2, dimension=4,
@@ -34,7 +45,12 @@ class SelectedSequenceTests(unittest.TestCase):
             logits, _ = inspector(inputs, training=True)
             bce = tf.reduce_sum(tf.nn.sigmoid_cross_entropy_with_logits(
                 labels=tf.constant([[1., 0.], [0., 1.]]), logits=logits))
-        grad = tape.gradient(bce, h.queries)
+        grad, threshold_grad = tape.gradient(bce, [h.queries, h.threshold_logits])
+        self.assertTrue(np.isfinite(threshold_grad.numpy()).all())
+        self.assertGreater(float(tf.linalg.norm(threshold_grad)), 0.)
+        before = h.selection_thresholds.numpy().copy()
+        h.threshold_logits.assign_sub(.1 * threshold_grad)
+        self.assertGreater(float(np.max(np.abs(h.selection_thresholds.numpy() - before))), 0.)
         self.assertTrue(np.isfinite(grad.numpy()).all())
         self.assertGreater(float(tf.linalg.norm(grad)), 0.)
         p = tf.constant([[[0.], [1.], [0.], [1.]]])
@@ -84,7 +100,7 @@ class SelectionTrainingSmokeTest(unittest.TestCase):
             run(['predict_clip_classifier.py', '--run-dir', str(root/'run'), '--audio', str(root/'0.wav'),
                  '--attention-output', str(root/'selection.npz')])
             with np.load(root/'selection.npz') as data:
-                np.testing.assert_array_equal(data['selected_mask'], data['weights'] > .5)
+                np.testing.assert_array_equal(data['selected_mask'], data['weights'] > data['selection_threshold'])
 
 if __name__ == '__main__':
     unittest.main()
