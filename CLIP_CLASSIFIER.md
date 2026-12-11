@@ -783,3 +783,44 @@ pooling are unchanged. Existing input-context checkpoints preserve their old
 log-average behavior when loaded/resumed and print a legacy-pooling message.
 Start a new run to use corrected pooling; pretrained encoders remain usable.
 Attention exports record the pooling convention.
+
+## Sigmoid selection followed by sequence classification
+
+Use these options on a new clip-classification run:
+
+```bash
+--pooling selected_sequence \
+--selection-threshold 0.5 \
+--selection-hidden-units 128 \
+--selection-continuity-weight 0.01
+```
+
+This head replaces temporal softmax pooling. Each class has one learned query
+and bias producing independent sigmoid scores for valid encoded frames. Scores
+strictly above the selection threshold select the original encoder vectors in
+temporal order. A shared GRU processes each class's selected sequence, followed
+by a separate linear classification head per class. No weighted context sum is
+formed. An empty selection produces a zero GRU state and the class output bias.
+The selection threshold is separate from `--threshold`, which evaluates clip
+predictions. Inspection outputs are sigmoid selection scores, not normalized
+attention weights or calibrated frame-event probabilities.
+
+The implementation scans original frames and skips the GRU state update for
+rejected frames; its forward result equals processing a compact selected
+sequence. This preserves order but does not encode the duration of removed gaps.
+It still computes candidate states for rejected frames, so sparse selection does
+not itself reduce training compute. A straight-through gate uses hard selection
+in the forward pass and sigmoid derivatives in backpropagation. This is a biased
+surrogate gradient, necessary because threshold indices are nondifferentiable.
+
+Continuity is the absolute difference between adjacent sigmoid scores, summed
+across valid adjacent frames and classes and averaged over recordings. Padding
+and clip boundaries do not contribute. The example weight is a starting setting,
+not a tuned value. Continuity encourages smooth selection but permits gaps and
+does not prevent selecting all or no frames; inspect the learned scores.
+
+Use one query per class, encoder contexts, and default `concat` aggregation.
+Dictionary options and attention regularizers are rejected for this head; use
+`--selection-continuity-weight` for continuity. Default `--speech-head attention`
+applies sequence selection to every class; `--speech-head mlp` keeps the separate
+speech MLP. Existing attention models and checkpoints retain their behavior.

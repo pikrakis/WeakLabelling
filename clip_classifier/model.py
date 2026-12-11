@@ -371,6 +371,85 @@ class ClassAttentionPooling(tf.keras.layers.Layer):
 
 
 @tf.keras.utils.register_keras_serializable(package='ClipClassifier')
+class SelectedSequenceHead(tf.keras.layers.Layer):
+    """Hard sigmoid frame selection followed by a shared, skip-state GRU.
+
+    Forward states equal running the GRU on the compact selected sequence.
+    Straight-through gates provide a biased surrogate gradient to the selector.
+    Empty selections have zero state and produce only the class bias.
+    """
+    def __init__(self, classes, hidden_units=128, selection_threshold=0.5,
+                 continuity_weight=0.0, normalize_queries=False, **kwargs):
+        super().__init__(**kwargs)
+        if classes < 1 or hidden_units < 1:
+            raise ValueError('classes and hidden_units must be positive')
+        if not math.isfinite(selection_threshold) or not 0 < selection_threshold < 1:
+            raise ValueError('selection_threshold must be in (0,1)')
+        if not math.isfinite(continuity_weight) or continuity_weight < 0:
+            raise ValueError('continuity_weight must be finite and nonnegative')
+        self.classes, self.hidden_units = classes, hidden_units
+        self.selection_threshold = selection_threshold
+        self.continuity_weight = continuity_weight
+        self.normalize_queries = normalize_queries
+        # Interface used by the existing training diagnostics.
+        self.query_aggregation, self.context_source = 'selection', 'encoder'
+        self.queries_per_class, self.input_context_pooling = 1, 'none'
+        self.cell = tf.keras.layers.GRUCell(hidden_units)
+
+    def build(self, input_shape):
+        dimension = input_shape[0][-1]
+        self.queries = self.add_weight(name='queries', shape=(self.classes, dimension), initializer='glorot_uniform')
+        self.selection_bias = self.add_weight(name='selection_bias', shape=(self.classes,), initializer='zeros')
+        self.classifiers = self.add_weight(name='classifiers', shape=(self.classes, self.hidden_units), initializer='glorot_uniform')
+        self.bias = self.add_weight(name='bias', shape=(self.classes,), initializer='zeros')
+        self.cell.build((None, dimension))
+        super().build(input_shape)
+
+    @staticmethod
+    def continuity_penalty(probabilities, valid):
+        adjacent = valid[:, 1:] & valid[:, :-1]
+        differences = tf.abs(probabilities[:, 1:] - probabilities[:, :-1])
+        # Sum time/classes per recording, then average recordings.
+        return tf.reduce_mean(tf.reduce_sum(tf.where(adjacent[..., None], differences,
+                                                     tf.zeros_like(differences)), axis=[1, 2]))
+
+    def weighted_penalties(self, weights, valid):
+        return tf.zeros((), weights.dtype), self.continuity_weight * self.continuity_penalty(weights, valid)
+
+    def weighted_cross_class_penalty(self):
+        return tf.zeros((), self.compute_dtype)
+
+    def call(self, inputs, training=None):
+        features, valid = inputs
+        queries = tf.math.l2_normalize(self.queries, axis=-1) if self.normalize_queries else self.queries
+        scores = tf.einsum('btd,cd->btc', features, queries) / tf.sqrt(tf.cast(tf.shape(features)[-1], features.dtype))
+        probabilities = tf.where(valid[..., None], tf.sigmoid(scores + self.selection_bias), tf.zeros_like(scores))
+        hard = tf.cast(probabilities > self.selection_threshold, features.dtype)
+        gates = probabilities + tf.stop_gradient(hard - probabilities)
+        batch = tf.shape(features)[0]
+        state = tf.zeros([batch * self.classes, self.hidden_units], features.dtype)
+
+        def body(t, state):
+            frame = tf.repeat(features[:, t], self.classes, axis=0)
+            candidate, _ = self.cell(frame, [state], training=training)
+            gate = tf.reshape(gates[:, t], [-1, 1])
+            return t + 1, state + gate * (candidate - state)
+
+        _, state = tf.while_loop(lambda t, _: t < tf.shape(features)[1], body,
+                                 (tf.constant(0), state))
+        state = tf.reshape(state, [batch, self.classes, self.hidden_units])
+        logits = tf.einsum('bcu,cu->bc', state, self.classifiers) + self.bias
+        if self.continuity_weight:
+            self.add_loss(self.continuity_weight * self.continuity_penalty(probabilities, valid))
+        return logits, probabilities
+
+    def get_config(self):
+        return dict(super().get_config(), classes=self.classes, hidden_units=self.hidden_units,
+                    selection_threshold=self.selection_threshold, continuity_weight=self.continuity_weight,
+                    normalize_queries=self.normalize_queries)
+
+
+@tf.keras.utils.register_keras_serializable(package='ClipClassifier')
 class SpeechPoolingHead(tf.keras.layers.Layer):
     """No attention: masked temporal mean/max, an MLP, and one speech logit."""
     def __init__(self, hidden_units=128, dropout=0.1, **kwargs):
@@ -463,7 +542,9 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
                  attention_smoothness_weight=0.0, speech_head='attention', speech_hidden_units=128,
                  cross_class_orthogonality_weight=0.0, sed_head=False, masked_feature_head=False, masked_hidden_units=128,
                  sed_decoder='linear', sed_hidden_units=128, context_source='encoder',
-                 input_context_pooling='linear_power', input_std=None, query_dictionary_size=0):
+                 input_context_pooling='linear_power', input_std=None, query_dictionary_size=0,
+                 pooling='attention', selection_threshold=0.5, selection_hidden_units=128,
+                 selection_continuity_weight=0.0):
     """Return classifier and an inspection model sharing all parameters.
 
     For input contexts, input_std must match the per-bin standard deviations
@@ -501,17 +582,29 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
     hidden = tf.keras.layers.LayerNormalization(epsilon=1e-6, name='encoder_output')(hidden)
     # Label order in this project is Speech, then the nine other event classes.
     attention_classes = classes if speech_head == 'attention' else classes - 1
-    logits, weights = ClassAttentionPooling(attention_classes, queries_per_class=queries_per_class,
-                                           query_aggregation=query_aggregation,
-                                           query_dictionary_size=query_dictionary_size,
-                                           orthogonality_weight=orthogonality_weight,
-                                           cross_class_orthogonality_weight=cross_class_orthogonality_weight,
-                                           normalize_queries=normalize_queries,
-                                           attention_smoothness_weight=attention_smoothness_weight,
-                                           context_source=context_source,
-                                           input_context_pooling=input_context_pooling, input_std=input_std,
-                                           name='class_attention')(
-                                               [hidden, valid, inputs] if context_source == 'input' else [hidden, valid])
+    if pooling not in ('attention', 'selected_sequence'):
+        raise ValueError('pooling must be attention or selected_sequence')
+    if pooling == 'selected_sequence':
+        if (queries_per_class != 1 or query_dictionary_size or query_aggregation != 'concat'
+                or context_source != 'encoder' or orthogonality_weight
+                or cross_class_orthogonality_weight or attention_smoothness_weight):
+            raise ValueError('Selected sequences require one query/class, encoder values, and no attention penalties; use selection_continuity_weight')
+        logits, weights = SelectedSequenceHead(
+            attention_classes, hidden_units=selection_hidden_units,
+            selection_threshold=selection_threshold, continuity_weight=selection_continuity_weight,
+            normalize_queries=normalize_queries, name='class_attention')([hidden, valid])
+    else:
+        logits, weights = ClassAttentionPooling(attention_classes, queries_per_class=queries_per_class,
+                                               query_aggregation=query_aggregation,
+                                               query_dictionary_size=query_dictionary_size,
+                                               orthogonality_weight=orthogonality_weight,
+                                               cross_class_orthogonality_weight=cross_class_orthogonality_weight,
+                                               normalize_queries=normalize_queries,
+                                               attention_smoothness_weight=attention_smoothness_weight,
+                                               context_source=context_source,
+                                               input_context_pooling=input_context_pooling, input_std=input_std,
+                                               name='class_attention')(
+                                                   [hidden, valid, inputs] if context_source == 'input' else [hidden, valid])
     if speech_head == 'mlp':
         speech_logit = SpeechPoolingHead(speech_hidden_units, dropout, name='speech_head')([hidden, valid])
         logits = tf.keras.layers.Concatenate(axis=-1, name='class_logits')([speech_logit, logits])

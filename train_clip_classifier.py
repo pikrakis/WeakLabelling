@@ -116,6 +116,11 @@ def main():
                         help='Pooling vectors per class; exact selected atom count in dictionary mode (default: 1)')
     parser.add_argument('--query-aggregation', choices=['concat', 'sum', 'dictionary'], default='concat',
                         help='Concatenate contexts, sum scores, or select shared queries per recording/class')
+    parser.add_argument('--pooling', choices=['attention', 'selected_sequence'], default='attention')
+    parser.add_argument('--selection-threshold', type=float, default=0.5)
+    parser.add_argument('--selection-hidden-units', type=int, default=128)
+    parser.add_argument('--selection-continuity-weight', type=float, default=0.0,
+                        help='L1 adjacent sigmoid-score penalty for selected_sequence pooling')
     parser.add_argument('--query-dictionary-size', type=int, default=0,
                         help='Shared learned query pool size M; required for dictionary aggregation')
     parser.add_argument('--context-source', choices=['encoder', 'input'], default='encoder',
@@ -176,6 +181,18 @@ def main():
         (saved_config or {}).get('feature_cache_dir') or DEFAULT_FEATURE_CACHE).resolve()
     if args.patience is not None and args.patience < 1:
         parser.error('--patience must be a positive integer')
+    if not math.isfinite(args.selection_threshold) or not 0 < args.selection_threshold < 1:
+        parser.error('--selection-threshold must be in (0,1)')
+    if args.selection_hidden_units < 1:
+        parser.error('--selection-hidden-units must be positive')
+    if not math.isfinite(args.selection_continuity_weight) or args.selection_continuity_weight < 0:
+        parser.error('--selection-continuity-weight must be finite and nonnegative')
+    if args.pooling == 'selected_sequence' and (
+            args.queries_per_class != 1 or args.query_aggregation != 'concat'
+            or args.query_dictionary_size or args.context_source != 'encoder'
+            or args.orthogonality_weight or args.cross_class_orthogonality_weight
+            or args.attention_smoothness_weight):
+        parser.error('selected_sequence requires one query/class and encoder contexts; use --selection-continuity-weight instead of attention penalties')
     if args.queries_per_class < 1:
         parser.error('--queries-per-class must be a positive integer')
     if args.query_aggregation == 'dictionary':
@@ -403,7 +420,10 @@ def main():
         else:
             mean, std = training_statistics(normalization_train, cache)
         np.savez(args.output_dir / 'normalization.npz', mean=mean, std=std)
-        model, _ = build_models(dimension=args.dimension, heads=args.heads, layers=args.layers,
+        model, _ = build_models(pooling=args.pooling, selection_threshold=args.selection_threshold,
+                                selection_hidden_units=args.selection_hidden_units,
+                                selection_continuity_weight=args.selection_continuity_weight,
+                                dimension=args.dimension, heads=args.heads, layers=args.layers,
                                 feedforward=args.feedforward, dropout=args.dropout,
                                 queries_per_class=args.queries_per_class, encoder=args.encoder,
                                 query_aggregation=args.query_aggregation, context_source=args.context_source, input_std=std.tolist(),

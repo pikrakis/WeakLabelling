@@ -70,6 +70,9 @@ def main():
         attention_labels = LABELS[1:] if any(layer.name == 'speech_head' for layer in model.layers) else LABELS
         head = model.get_layer('class_attention')
         dictionary = {}
+        if head.query_aggregation == 'selection':
+            dictionary = dict(selection_threshold=head.selection_threshold,
+                              selected_mask=attention.numpy()[0] > head.selection_threshold)
         if head.query_aggregation == 'dictionary':
             head_inputs = tf.keras.Model(model.input, head.input)(inputs, training=False)
             coefficients = head.dictionary_coefficients(head_inputs[0], head_inputs[1]).numpy()[0]
