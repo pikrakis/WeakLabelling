@@ -48,6 +48,8 @@ def clip_metrics(targets, probabilities, threshold=0.5):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--sed-only', action='store_true',
+                        help='Train only the frame classifier on strongly annotated sources')
     parser.add_argument('--masked-only', action='store_true',
                         help='Pretrain only on masked unlabeled features; no clip/SED tasks')
     parser.add_argument('--pretrained-encoder', type=Path,
@@ -178,7 +180,7 @@ def main():
             args.epochs = saved_config['epochs']
         if '--patience' not in supplied:
             args.patience = saved_config.get('patience')
-    elif not all((args.audio_dir, args.metadata, args.output_dir)):
+    elif not args.output_dir or (not args.sed_only and not all((args.audio_dir, args.metadata))):
         parser.error('--audio-dir, --metadata, and --output-dir are required for a new run')
     args.feature_cache_dir = Path(args.feature_cache_dir or
         (saved_config or {}).get('feature_cache_dir') or DEFAULT_FEATURE_CACHE).resolve()
@@ -239,6 +241,15 @@ def main():
         parser.error('--sed-agreement-weight must be finite and nonnegative')
     if args.sed_agreement_weight and (not sed_enabled or args.encoder != 'transformer'):
         parser.error('--sed-agreement-weight requires a Transformer and a strong source assigned to sed or both')
+    if args.sed_only:
+        if not sed_enabled:
+            parser.error('--sed-only requires a strong source assigned to sed')
+        if (args.audio_dir or args.metadata or args.include_unlabeled
+                or (args.include_strong_real and args.strong_real_task != 'sed')
+                or (args.include_synthetic and args.synthetic_task != 'sed')
+                or args.task_sampling == 'balanced'
+                or args.batch_sampling == 'balanced' or args.class_weighting == 'balanced'):
+            parser.error('--sed-only requires only SED sources and no clip or masked training options')
     if args.sed_hidden_units < 1:
         parser.error('--sed-hidden-units must be positive')
     if args.sed_head == 'autoregressive' and not sed_enabled:
@@ -260,7 +271,7 @@ def main():
         if absent:
             parser.error(f'Saved split audio is missing: {absent[0]}')
     else:
-        records, missing = read_manifest(args.metadata, args.audio_dir)
+        records, missing = ([], []) if args.sed_only else read_manifest(args.metadata, args.audio_dir)
     if not args.resume and args.validation_metadata:
         train = records
         validation, missing_validation = read_manifest(args.validation_metadata, args.validation_audio_dir)
@@ -321,17 +332,17 @@ def main():
             except (ValueError, OSError) as error:
                 parser.error(str(error))
     normalization_train = list({r['path']: r for r in train + sed_train + unlabeled_train}.values())
-    if not train or not validation:
+    if not (sed_train if args.sed_only else train) or not validation:
         parser.error('Training and validation must both contain available audio')
     try:
         sampler = BalancedBatchSampler(train, args.batch_size) if args.batch_sampling == 'balanced' else None
     except ValueError as error:
         parser.error(str(error))
     weight_statistics = (saved_config.get('class_weight_statistics') if args.resume else
-                         frequency_weight_statistics(train, balanced=args.class_weighting == 'balanced'))
+                         frequency_weight_statistics(train, balanced=args.class_weighting == 'balanced') if train else None)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
-    config.update(labels=LABELS, features=FEATURE_CONFIG, checkpoint_selection='lowest_validation_bce',
+    config.update(labels=LABELS, features=FEATURE_CONFIG, checkpoint_selection=('lowest_validation_sed_bce' if args.sed_only else 'lowest_validation_bce'),
                   loss_reduction='sum_over_classes_mean_over_batch',
                   tensorflow_version=tf.__version__, normalization='per-mel-bin training frames only')
     config['training_source_counts'] = dict(Counter(record.get('source', 'weak') for record in train))
@@ -378,7 +389,7 @@ def main():
         print(f'  {source}: added={report["included"]}, missing={len(report["missing"])}, '
               f'excluded validation overlap={len(report["excluded_validation_overlap"])}, '
               f'excluded training duplicates={len(report["excluded_training_duplicate"])}', flush=True)
-    for name, split in [('train', train), ('validation', validation)]:
+    for name, split in ([] if args.sed_only else [('train', train), ('validation', validation)]):
         support = np.asarray([r['target'] for r in split]).sum(axis=0)
         print(f'{name}: {len(split)} clips; positive support {dict(zip(LABELS, support.tolist()))}', flush=True)
         if np.any(support == 0):
@@ -624,7 +635,7 @@ def main():
         validation_weighted_class_loss = np.zeros(len(LABELS), dtype=np.float64)
         validation_weighted_loss = 0.0
         validation_orthogonality = validation_smoothness = 0.0
-        for inputs, targets in batches(validation, cache, mean, std, args.batch_size):
+        for inputs, targets in (() if args.sed_only else batches(validation, cache, mean, std, args.batch_size)):
             logits, weights = training_view(inputs, training=False)
             orthogonality, smoothness = head.weighted_penalties(weights, inputs['valid_frames'])
             validation_orthogonality += float(orthogonality) * len(targets)
@@ -652,28 +663,32 @@ def main():
                 sed_tp += (predicted & actual & mask).sum(axis=(0, 1))
                 sed_fp += (predicted & ~actual & mask).sum(axis=(0, 1))
                 sed_fn += (~predicted & actual & mask).sum(axis=(0, 1))
-        targets, probabilities = np.concatenate(truth), np.concatenate(predictions)
-        metrics = clip_metrics(targets, probabilities, threshold=args.threshold)
-        metrics.update(epoch=epoch + 1, train_bce=training_loss / training_samples,
-                       validation_bce=validation_loss / len(validation), training_samples_drawn=training_samples)
+        if not args.sed_only:
+            targets, probabilities = np.concatenate(truth), np.concatenate(predictions)
+            metrics = clip_metrics(targets, probabilities, threshold=args.threshold)
+            metrics.update(epoch=epoch + 1, train_bce=training_loss / training_samples,
+                           validation_bce=validation_loss / len(validation), training_samples_drawn=training_samples)
+        if args.sed_only:
+            metrics = dict(epoch=epoch + 1, train_objective=0., validation_objective=0.)
         metrics['task_updates'] = task_updates
         metrics['task_samples_drawn'] = dict(clip=training_samples, sed=sed_training_samples,
                                             masked=masked_training_samples)
         print(f'  Task updates: {task_updates}; clips drawn: {metrics["task_samples_drawn"]}', flush=True)
-        metrics['train_weighted_bce'] = training_weighted_loss / training_samples
-        metrics['validation_weighted_bce'] = validation_weighted_loss / len(validation)
-        metrics['train_weighted_orthogonality'] = training_penalty / training_samples
-        metrics['validation_weighted_orthogonality'] = validation_orthogonality / len(validation)
-        metrics['train_weighted_attention_smoothness'] = training_smoothness / training_samples
-        metrics['validation_weighted_attention_smoothness'] = validation_smoothness / len(validation)
-        metrics['train_weighted_cross_class_orthogonality'] = training_cross_class / training_samples
-        metrics['validation_weighted_cross_class_orthogonality'] = float(head.weighted_cross_class_penalty())
-        metrics['train_objective'] = (metrics['train_weighted_bce'] + metrics['train_weighted_orthogonality']
-                                      + metrics['train_weighted_attention_smoothness']
-                                      + metrics['train_weighted_cross_class_orthogonality'])
-        metrics['validation_objective'] = (metrics['validation_weighted_bce'] + metrics['validation_weighted_orthogonality']
-                                           + metrics['validation_weighted_attention_smoothness']
-                                           + metrics['validation_weighted_cross_class_orthogonality'])
+        if not args.sed_only:
+            metrics['train_weighted_bce'] = training_weighted_loss / training_samples
+            metrics['validation_weighted_bce'] = validation_weighted_loss / len(validation)
+            metrics['train_weighted_orthogonality'] = training_penalty / training_samples
+            metrics['validation_weighted_orthogonality'] = validation_orthogonality / len(validation)
+            metrics['train_weighted_attention_smoothness'] = training_smoothness / training_samples
+            metrics['validation_weighted_attention_smoothness'] = validation_smoothness / len(validation)
+            metrics['train_weighted_cross_class_orthogonality'] = training_cross_class / training_samples
+            metrics['validation_weighted_cross_class_orthogonality'] = float(head.weighted_cross_class_penalty())
+            metrics['train_objective'] = (metrics['train_weighted_bce'] + metrics['train_weighted_orthogonality']
+                                          + metrics['train_weighted_attention_smoothness']
+                                          + metrics['train_weighted_cross_class_orthogonality'])
+            metrics['validation_objective'] = (metrics['validation_weighted_bce'] + metrics['validation_weighted_orthogonality']
+                                               + metrics['validation_weighted_attention_smoothness']
+                                               + metrics['validation_weighted_cross_class_orthogonality'])
         if sed_enabled:
             metrics['train_sed_bce'] = sed_training_loss / sed_training_samples
             metrics['validation_sed_bce'] = sed_validation_loss / len(sed_validation)
@@ -712,14 +727,19 @@ def main():
             metrics['validation_objective'] += args.masked_feature_weight * metrics['validation_masked_feature_mse']
             print(f'  Masked feature MSE: train={metrics["train_masked_feature_mse"]:.6f}, '
                   f'validation={metrics["validation_masked_feature_mse"]:.6f}', flush=True)
-        for i, label in enumerate(LABELS):
-            metrics['classes'][label].update(train_bce=float(training_class_loss[i] / training_samples),
-                                            train_weighted_bce=float(training_weighted_class_loss[i] / training_samples),
-                                            validation_weighted_bce=float(validation_weighted_class_loss[i] / len(validation)),
-                                            training_positive_draws=int(training_positive_draws[i]),
-                                            validation_bce=float(validation_class_loss[i] / len(validation)))
+        if not args.sed_only:
+            for i, label in enumerate(LABELS):
+                metrics['classes'][label].update(train_bce=float(training_class_loss[i] / training_samples),
+                                                train_weighted_bce=float(training_weighted_class_loss[i] / training_samples),
+                                                validation_weighted_bce=float(validation_weighted_class_loss[i] / len(validation)),
+                                                training_positive_draws=int(training_positive_draws[i]),
+                                                validation_bce=float(validation_class_loss[i] / len(validation)))
         if not np.isfinite(metrics['validation_objective']) or not np.isfinite(metrics['train_objective']):
             raise RuntimeError('Nonfinite loss; run stopped')
+        # Keep the checkpoint state format compatible with older runs.
+        if args.sed_only:
+            metrics['validation_bce'] = metrics['validation_sed_bce']
+            metrics['macro_f1'] = metrics['sed_frame_macro_f1']
         new_best = metrics['validation_bce'] < best
         best_record = metrics if new_best else min(history, key=lambda row: row['validation_bce'])
         metrics.update(best_epoch=best_record['epoch'],
@@ -727,39 +747,41 @@ def main():
                        best_macro_f1=best_record['macro_f1'], is_new_best=new_best)
         with (args.output_dir / 'history.jsonl').open('a') as output:
             output.write(json.dumps(metrics) + '\n')
-        print(f'Epoch {epoch+1}/{args.epochs}: train BCE={metrics["train_bce"]:.4f}, '
-              f'validation BCE={metrics["validation_bce"]:.4f}, '
-              f'macro F1={metrics["macro_f1"]:.4f} (threshold={args.threshold:g})', flush=True)
-        if args.class_weighting == 'balanced':
-            print(f'  Frequency-weighted BCE: train={metrics["train_weighted_bce"]:.4f}, '
-                  f'validation={metrics["validation_weighted_bce"]:.4f} '
-                  '(checkpoint selection still uses unweighted validation BCE)', flush=True)
-        print(f'  Weighted orthogonality: train={metrics["train_weighted_orthogonality"]:.6e}, '
-              f'validation={metrics["validation_weighted_orthogonality"]:.6e}', flush=True)
-        print(f'  Weighted cross-class orthogonality: train={metrics["train_weighted_cross_class_orthogonality"]:.6e}, '
-              f'validation={metrics["validation_weighted_cross_class_orthogonality"]:.6e}', flush=True)
-        print(f'  Weighted attention smoothness: train={metrics["train_weighted_attention_smoothness"]:.6e}, '
-              f'validation={metrics["validation_weighted_attention_smoothness"]:.6e}; '
-              f'total train objective={metrics["train_objective"]:.4f}', flush=True)
-        print(f'  Training positive draws: {dict(zip(LABELS, training_positive_draws.tolist()))}', flush=True)
-        print('  Per-class metrics (P/R/F1 and counts refer to validation):', flush=True)
-        weighted_header = f' {"WTrain":>9} {"WVal":>9}' if args.class_weighting == 'balanced' else ''
-        print(f'  {"Class":27} {"Train BCE":>9} {"Val BCE":>9}' + weighted_header + f' {"P":>7} {"R":>7} '
-              f'{"F1":>7} {"Actual+":>8} {"Pred+":>7} {"TP":>5} {"FP":>5} {"FN":>5}', flush=True)
-        for label, values in metrics['classes'].items():
-            weighted_values = (f' {values["train_weighted_bce"]:9.4f} {values["validation_weighted_bce"]:9.4f}'
-                               if args.class_weighting == 'balanced' else '')
-            print(f'  {label:27} {values["train_bce"]:9.4f} {values["validation_bce"]:9.4f}' + weighted_values + ' '
-                  f'{values["precision"]:7.3f} {values["recall"]:7.3f} {values["f1"]:7.3f} '
-                  f'{values["positive_clips"]:8d} {values["predicted_positive_clips"]:7d} '
-                  f'{values["tp"]:5d} {values["fp"]:5d} {values["fn"]:5d}', flush=True)
+        if not args.sed_only:
+            print(f'Epoch {epoch+1}/{args.epochs}: train BCE={metrics["train_bce"]:.4f}, '
+                  f'validation BCE={metrics["validation_bce"]:.4f}, '
+                  f'macro F1={metrics["macro_f1"]:.4f} (threshold={args.threshold:g})', flush=True)
+            if args.class_weighting == 'balanced':
+                print(f'  Frequency-weighted BCE: train={metrics["train_weighted_bce"]:.4f}, '
+                      f'validation={metrics["validation_weighted_bce"]:.4f} '
+                      '(checkpoint selection still uses unweighted validation BCE)', flush=True)
+            print(f'  Weighted orthogonality: train={metrics["train_weighted_orthogonality"]:.6e}, '
+                  f'validation={metrics["validation_weighted_orthogonality"]:.6e}', flush=True)
+            print(f'  Weighted cross-class orthogonality: train={metrics["train_weighted_cross_class_orthogonality"]:.6e}, '
+                  f'validation={metrics["validation_weighted_cross_class_orthogonality"]:.6e}', flush=True)
+            print(f'  Weighted attention smoothness: train={metrics["train_weighted_attention_smoothness"]:.6e}, '
+                  f'validation={metrics["validation_weighted_attention_smoothness"]:.6e}; '
+                  f'total train objective={metrics["train_objective"]:.4f}', flush=True)
+            print(f'  Training positive draws: {dict(zip(LABELS, training_positive_draws.tolist()))}', flush=True)
+            print('  Per-class metrics (P/R/F1 and counts refer to validation):', flush=True)
+            weighted_header = f' {"WTrain":>9} {"WVal":>9}' if args.class_weighting == 'balanced' else ''
+            print(f'  {"Class":27} {"Train BCE":>9} {"Val BCE":>9}' + weighted_header + f' {"P":>7} {"R":>7} '
+                  f'{"F1":>7} {"Actual+":>8} {"Pred+":>7} {"TP":>5} {"FP":>5} {"FN":>5}', flush=True)
+            for label, values in metrics['classes'].items():
+                weighted_values = (f' {values["train_weighted_bce"]:9.4f} {values["validation_weighted_bce"]:9.4f}'
+                                   if args.class_weighting == 'balanced' else '')
+                print(f'  {label:27} {values["train_bce"]:9.4f} {values["validation_bce"]:9.4f}' + weighted_values + ' '
+                      f'{values["precision"]:7.3f} {values["recall"]:7.3f} {values["f1"]:7.3f} '
+                      f'{values["positive_clips"]:8d} {values["predicted_positive_clips"]:7d} '
+                      f'{values["tp"]:5d} {values["fp"]:5d} {values["fn"]:5d}', flush=True)
         if new_best:
             bad_epochs = 0
             best = metrics['validation_bce']
             model.save(args.output_dir / 'best.keras')
             (args.output_dir / 'best_metrics.json').write_text(json.dumps(metrics, indent=2))
-            np.savez(args.output_dir / 'validation_predictions.npz', targets=targets,
-                     probabilities=probabilities, filenames=np.asarray([r['filename'] for r in validation]))
+            if not args.sed_only:
+                np.savez(args.output_dir / 'validation_predictions.npz', targets=targets,
+                         probabilities=probabilities, filenames=np.asarray([r['filename'] for r in validation]))
         else:
             bad_epochs += 1
         history.append(metrics)
@@ -768,13 +790,14 @@ def main():
                                                     target_epochs=args.epochs, patience=args.patience,
                                                     task_sampling_state={name: stream.state_dict()
                                                         for name, stream in task_streams.items()}))
+        selection_label = 'frame BCE' if args.sed_only else 'BCE'
         print(f'  Best so far: epoch {metrics["best_epoch"]} | '
-              f'validation BCE={metrics["best_validation_bce"]:.4f} | '
+              f'validation {selection_label}={metrics["best_validation_bce"]:.4f} | '
               f'macro F1={metrics["best_macro_f1"]:.4f}'
               + (' [NEW BEST]' if new_best else '')
-              + ' (selected by lowest validation BCE)', flush=True)
+              + f' (selected by lowest validation {selection_label})', flush=True)
         if args.patience is not None and bad_epochs >= args.patience:
-            print(f'Early stopping: validation BCE has not improved for {bad_epochs} epochs.', flush=True)
+            print(f'Early stopping: validation {selection_label} has not improved for {bad_epochs} epochs.', flush=True)
             break
     print(f'Best model: {args.output_dir / "best.keras"}', flush=True)
 

@@ -101,6 +101,20 @@ class SedTests(unittest.TestCase):
                 metrics['train_bce']+.3*metrics['train_sed_bce']+.2*metrics['train_sed_agreement'], places=5)
             self.assertAlmostEqual(sum(v['validation_bce'] for v in metrics['sed_classes'].values()),
                                    metrics['validation_sed_bce'], places=5)
+            sed_only_run = root/'sed-only'
+            sed_only = command[:2] + [
+                '--sed-only', '--output-dir', str(sed_only_run),
+                '--validation-audio-dir', str(root), '--validation-metadata', str(root/'val.tsv'),
+                '--include-strong-real', '--strong-real-audio-dir', str(root),
+                '--strong-real-metadata', str(root/'real.tsv'), '--strong-real-task', 'sed',
+                '--sed-agreement-weight', '.2', '--epochs', '1', '--batch-size', '2',
+                '--dimension', '8', '--heads', '2', '--layers', '1', '--feedforward', '16']
+            execute(sed_only)
+            sed_only_metrics = json.loads((sed_only_run/'best_metrics.json').read_text())
+            self.assertEqual(sed_only_metrics['task_updates'], dict(clip=0, sed=1, masked=0))
+            self.assertGreater(sed_only_metrics['train_sed_agreement'], 0)
+            self.assertEqual(sed_only_metrics['best_validation_bce'], sed_only_metrics['validation_sed_bce'])
+            execute([sys.executable,'train_clip_classifier.py','--resume',str(sed_only_run),'--epochs','2'])
             for name in ['weak','real','synth','val']:
                 (root/f'{name}.tsv').write_text('changed')
             execute([sys.executable,'train_clip_classifier.py','--resume',str(run),'--epochs','2'])
