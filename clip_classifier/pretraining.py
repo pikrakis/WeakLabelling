@@ -75,7 +75,7 @@ def run_masked_pretraining(args, parser):
                       '--pretrained-encoder', '--speech-head', '--queries-per-class',
                       '--orthogonality-weight', '--cross-class-orthogonality-weight',
                       '--attention-smoothness-weight', '--class-weighting', '--batch-sampling',
-                      '--task-sampling', '--sed-head', '--sed-loss-weight', '--sed-hidden-units',
+                      '--task-sampling', '--sed-head', '--sed-loss-weight', '--sed-hidden-units', '--sed-agreement-weight',
                       '--query-aggregation', '--normalize-queries', '--speech-hidden-units',
                       '--strong-real-task', '--synthetic-task', '--strong-real-audio-dir',
                       '--strong-real-metadata', '--synthetic-audio-dir', '--synthetic-metadata',

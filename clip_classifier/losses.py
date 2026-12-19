@@ -60,6 +60,26 @@ def frame_bce(targets, logits, valid):
     return tf.reduce_mean(tf.reduce_sum(per_class, axis=-1)), tf.reduce_mean(per_class, axis=0)
 
 
+def frame_attention_agreement(targets, logits, valid, pair_logits):
+    """Average squared prediction differences weighted by detached frame affinities.
+
+    Count valid distinct frame pairs only for classes annotated in both frames.
+    The symmetric sum counts each pair twice in both numerator and denominator.
+    """
+    pair_logits = tf.stop_gradient(tf.cast(pair_logits, tf.float32))
+    weights = tf.sigmoid(0.5 * (pair_logits + tf.linalg.matrix_transpose(pair_logits)))
+    weights = tf.where(valid[:, :, None] & valid[:, None, :], weights, 0.)
+    weights = tf.linalg.set_diag(weights, tf.zeros_like(tf.linalg.diag_part(weights)))
+    positive = tf.cast((targets > 0.5) & valid[..., None], tf.float32)
+    probabilities = tf.sigmoid(tf.cast(logits, tf.float32))
+    gated = positive * probabilities
+    # Expand (p_i-p_j)^2 using matrix products instead of forming [B,T,T,C].
+    degree = tf.matmul(weights, positive)
+    denominator = tf.reduce_sum(positive * degree)
+    numerator = 2. * tf.reduce_sum(gated * (probabilities * degree - tf.matmul(weights, gated)))
+    return tf.math.divide_no_nan(tf.maximum(numerator, 0.), denominator)
+
+
 def masked_feature_mse(targets, predictions, masked, valid):
     """Mean mel bins and masked valid frames per clip, then mean clips."""
     selected = tf.cast(masked & valid, predictions.dtype)

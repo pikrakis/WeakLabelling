@@ -14,7 +14,7 @@ from clip_classifier.data import (FEATURE_CONFIG, LABELS, BalancedBatchSampler, 
 from clip_classifier.model import build_inspection_model, build_models
 from clip_classifier.checkpoint import load_checkpoint, save_checkpoint
 from clip_classifier.cache import DEFAULT_FEATURE_CACHE, legacy_cache_directories, reuse_legacy_features
-from clip_classifier.losses import FrequencyWeightedBCE, frequency_weight_statistics, frame_bce, masked_feature_mse
+from clip_classifier.losses import FrequencyWeightedBCE, frequency_weight_statistics, frame_attention_agreement, frame_bce, masked_feature_mse
 
 from clip_classifier.masked import read_unlabeled_manifest, masked_batches
 from clip_classifier.task_sampling import PersistentTaskSampler, persistent_batches, task_rounds
@@ -83,6 +83,8 @@ def main():
                         help='GRU units in autoregressive SED decoder (default: 128)')
     parser.add_argument('--sed-loss-weight', type=float, default=1.0,
                         help='Weight of frame BCE: sum classes, mean valid frames per clip, mean clips')
+    parser.add_argument('--sed-agreement-weight', type=float, default=0.0,
+                        help='Weight of attention-based prediction agreement on strongly labeled frames')
     parser.add_argument('--include-unlabeled', action='store_true',
                         help='Train masked feature prediction on unlabeled audio')
     parser.add_argument('--unlabeled-audio-dir', type=Path,
@@ -233,6 +235,10 @@ def main():
         parser.error('--mask-span-frames and --masked-hidden-units must be positive')
     sed_enabled = ((args.include_strong_real and args.strong_real_task != 'clip') or
                    (args.include_synthetic and args.synthetic_task != 'clip'))
+    if not math.isfinite(args.sed_agreement_weight) or args.sed_agreement_weight < 0:
+        parser.error('--sed-agreement-weight must be finite and nonnegative')
+    if args.sed_agreement_weight and (not sed_enabled or args.encoder != 'transformer'):
+        parser.error('--sed-agreement-weight requires a Transformer and a strong source assigned to sed or both')
     if args.sed_hidden_units < 1:
         parser.error('--sed-hidden-units must be positive')
     if args.sed_head == 'autoregressive' and not sed_enabled:
@@ -502,6 +508,12 @@ def main():
         if args.sed_head == 'autoregressive':
             sed_features_view = tf.keras.Model(model.input, sed_layer.input[0])
 
+        if args.sed_agreement_weight:
+            attention_block = model.get_layer(f'transformer_{args.layers - 1}')
+            prediction_tensor = (sed_layer.input[0] if args.sed_head == 'autoregressive'
+                                 else sed_layer.output)
+            agreement_view = tf.keras.Model(model.input, [prediction_tensor, attention_block.input[0]])
+
     def sed_terms(inputs, targets, training=False):
         if args.sed_head == 'autoregressive' and training:
             features = sed_features_view(inputs, training=True)
@@ -514,11 +526,22 @@ def main():
     @tf.function(reduce_retracing=True)
     def sed_step(inputs, targets):
         with tf.GradientTape() as tape:
-            bce, per_class, _ = sed_terms(inputs, targets, training=True)
-            loss = args.sed_loss_weight * bce
+            agreement = tf.constant(0., tf.float32)
+            if args.sed_agreement_weight:
+                autoregressive = args.sed_head == 'autoregressive'
+                prediction, attention_input = agreement_view(inputs, training=autoregressive)
+                valid = inputs['valid_frames']
+                logits = (sed_layer.decode(prediction, valid, targets=targets, training=True)
+                          if autoregressive else prediction)
+                bce, per_class = frame_bce(targets, logits, valid)
+                pair_logits = attention_block.frame_pair_logits(tf.stop_gradient(attention_input))
+                agreement = frame_attention_agreement(targets, logits, valid, pair_logits)
+            else:
+                bce, per_class, _ = sed_terms(inputs, targets, training=True)
+            loss = args.sed_loss_weight * bce + args.sed_agreement_weight * tf.cast(agreement, bce.dtype)
         gradients = tape.gradient(loss, model.trainable_variables)
         optimizer.apply_gradients((g, v) for g, v in zip(gradients, model.trainable_variables) if g is not None)
-        return bce, per_class
+        return bce, per_class, agreement
 
     if args.include_unlabeled:
         masked_view = tf.keras.Model(model.input, model.get_layer('masked_feature_prediction').output)
@@ -546,7 +569,7 @@ def main():
         training_weighted_class_loss = np.zeros(len(LABELS), dtype=np.float64)
         training_samples = 0
         training_positive_draws = np.zeros(len(LABELS), dtype=int)
-        sed_training_loss = 0.
+        sed_training_loss = sed_training_agreement = 0.
         sed_training_class = np.zeros(len(LABELS))
         task_updates = dict(clip=0, sed=0, masked=0)
         sed_training_samples = masked_training_samples = 0
@@ -585,7 +608,8 @@ def main():
             if sed_batch is not None:
                 task_updates['sed'] += 1
                 inputs, frame_truth = sed_batch
-                sed_loss, sed_class = sed_step(inputs, frame_truth)
+                sed_loss, sed_class, agreement = sed_step(inputs, frame_truth)
+                sed_training_agreement += float(agreement) * len(frame_truth)
                 sed_training_samples += len(frame_truth)
                 sed_training_loss += float(sed_loss) * len(frame_truth)
                 sed_training_class += sed_class.numpy() * len(frame_truth)
@@ -655,6 +679,10 @@ def main():
             metrics['validation_sed_bce'] = sed_validation_loss / len(sed_validation)
             metrics['train_objective'] += args.sed_loss_weight * metrics['train_sed_bce']
             metrics['validation_objective'] += args.sed_loss_weight * metrics['validation_sed_bce']
+            if args.sed_agreement_weight:
+                metrics['train_sed_agreement'] = sed_training_agreement / sed_training_samples
+                metrics['train_objective'] += args.sed_agreement_weight * metrics['train_sed_agreement']
+                print(f'  SED agreement: train={metrics["train_sed_agreement"]:.6f}', flush=True)
             metrics['sed_classes'] = {label: dict(
                 train_bce=float(sed_training_class[i] / sed_training_samples),
                 validation_bce=float(sed_validation_class[i] / len(sed_validation)),

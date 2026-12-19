@@ -467,6 +467,20 @@ clips; padded frames contribute neither loss nor metrics. `--sed-loss-weight`
 (default 1, finite and positive) scales this loss. SED BCE is unweighted;
 `--class-weighting` and `--batch-sampling` continue to apply only to clip training.
 
+To add prediction agreement to Transformer SED training, pass
+`--sed-agreement-weight 0.1` together with a strong source assigned to `sed`
+or `both`. The weight defaults to zero. This adds the weighted agreement
+term to the existing frame BCE only on strongly annotated training batches.
+For each valid pair of distinct frames within a clip, the loss averages squared
+differences in sigmoid predictions for classes annotated as present in **both**
+frames. It weights that average by the sigmoid of the last encoder block's
+pre-softmax self-attention scores, averaged over heads and directions.
+The weights are detached for this loss. Batches with no eligible pairs
+contribute zero. Pair affinities require quadratic memory in frame count when
+enabled. The raw term is logged as `train_sed_agreement` and its weighted
+contribution is included in `train_objective`. Validation and checkpoint
+selection use the existing metrics.
+
 One epoch processes the clip pool and the SED pool. Their batches alternate while
 both have batches left; the remaining batches of the longer pool then finish.
 SED sampling is shuffled, without oversampling. A `both` clip receives one

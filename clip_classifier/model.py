@@ -48,6 +48,18 @@ class TransformerBlock(tf.keras.layers.Layer):
         hidden = hidden + self.drop2(self.ffn(self.norm2(hidden), training=training), training=training)
         return tf.where(valid[..., None], hidden, tf.zeros_like(hidden))
 
+    def frame_pair_logits(self, features):
+        """Mean pre-softmax self-attention logits over heads, before padding masks."""
+        hidden = self.norm1(features)
+        queries = tf.cast(self.attention.query_dense(hidden), tf.float32)
+        keys = tf.cast(self.attention.key_dense(hidden), tf.float32)
+        # Flatten heads so one matmul sums the dot products without a [B,H,T,T] tensor.
+        shape = tf.shape(hidden)
+        queries = tf.reshape(queries, [shape[0], shape[1], self.dimension])
+        keys = tf.reshape(keys, [shape[0], shape[1], self.dimension])
+        scale = self.heads * (self.dimension // self.heads) ** 0.5
+        return tf.matmul(queries, keys, transpose_b=True) / scale
+
     def get_config(self):
         return dict(super().get_config(), dimension=self.dimension, heads=self.heads,
                     feedforward=self.feedforward, dropout=self.dropout_rate)

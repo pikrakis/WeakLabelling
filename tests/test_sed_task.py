@@ -9,7 +9,7 @@ import numpy as np
 import soundfile as sf
 import tensorflow as tf
 from clip_classifier.data import frame_targets, LABELS, read_strong_manifest
-from clip_classifier.losses import frame_bce
+from clip_classifier.losses import frame_attention_agreement, frame_bce
 from clip_classifier.model import build_models
 
 class SedTests(unittest.TestCase):
@@ -30,6 +30,24 @@ class SedTests(unittest.TestCase):
         self.assertAlmostEqual(float(tf.reduce_sum(per_class)), float(loss), places=5)
         self.assertTrue((gradient[0,1:] == 0).all())
         self.assertAlmostEqual(gradient[0,0,0], 4*gradient[1,0,0])
+
+    def test_frame_agreement_weights_shared_events_and_detaches_scores(self):
+        probabilities = np.array([[[.9, .8], [.5, .2], [.4, .3], [.1, .9]]], np.float32)
+        logits = tf.Variable(np.log(probabilities / (1 - probabilities)))
+        targets = tf.constant([[[1., 1.], [1., 0.], [1., 0.], [1., 1.]]])
+        valid = tf.constant([[True, True, True, False]])
+        scores = tf.Variable([[[0., 2., 0., 10.], [0., 0., -1., 10.],
+                               [0., -1., 0., 10.], [10., 10., 10., 0.]]])
+        with tf.GradientTape() as tape:
+            loss = frame_attention_agreement(targets, logits, valid, scores)
+        logits_grad, scores_grad = tape.gradient(loss, [logits, scores])
+        weights = 1 / (1 + np.exp(-np.array([1., 0., -1.])))
+        expected = np.average([.4**2, .5**2, .1**2], weights=weights)
+        self.assertAlmostEqual(float(loss), expected, places=6)
+        np.testing.assert_array_equal(logits_grad.numpy()[0, :, 1], 0.)
+        np.testing.assert_array_equal(logits_grad.numpy()[0, 3], 0.)
+        self.assertIsNone(scores_grad)
+        self.assertEqual(float(frame_attention_agreement(tf.zeros_like(targets), logits, valid, scores)), 0.)
 
     def test_sed_updates_encoder_without_updating_clip_head(self):
         for encoder in ['transformer', 'bigru']:
@@ -67,7 +85,7 @@ class SedTests(unittest.TestCase):
                 '--strong-real-metadata',str(root/'real.tsv'),'--strong-real-task','sed',
                 '--include-synthetic','--synthetic-audio-dir',str(root),
                 '--synthetic-metadata',str(root/'synth.tsv'),'--synthetic-task','both',
-                '--sed-loss-weight','.3','--sed-head','autoregressive','--sed-hidden-units','8']
+                '--sed-loss-weight','.3','--sed-agreement-weight','.2','--sed-head','autoregressive','--sed-hidden-units','8']
             def execute(args):
                 result = subprocess.run(args, cwd=repository, env=env, capture_output=True, text=True, timeout=180)
                 self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
@@ -78,8 +96,9 @@ class SedTests(unittest.TestCase):
             self.assertEqual({r['source'] for r in manifest['sed_train']}, {'strong_real','synthetic'})
             metrics = json.loads((run/'best_metrics.json').read_text())
             self.assertGreater(metrics['train_sed_bce'], 0)
+            self.assertGreater(metrics['train_sed_agreement'], 0)
             self.assertAlmostEqual(metrics['train_objective'],
-                metrics['train_bce']+.3*metrics['train_sed_bce'], places=5)
+                metrics['train_bce']+.3*metrics['train_sed_bce']+.2*metrics['train_sed_agreement'], places=5)
             self.assertAlmostEqual(sum(v['validation_bce'] for v in metrics['sed_classes'].values()),
                                    metrics['validation_sed_bce'], places=5)
             for name in ['weak','real','synth','val']:
