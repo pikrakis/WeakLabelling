@@ -718,16 +718,21 @@ def main():
         if sed_enabled:
             metrics['train_sed_bce'] = sed_training_loss / sed_training_samples
             metrics['validation_sed_bce'] = sed_validation_loss / len(sed_validation)
-            metrics['train_objective'] += args.sed_loss_weight * metrics['train_sed_bce']
+            weighted_sed_bce = args.sed_loss_weight * metrics['train_sed_bce']
+            weighted_agreement = 0.
+            weighted_mixed_pair = 0.
             metrics['validation_objective'] += args.sed_loss_weight * metrics['validation_sed_bce']
             if args.sed_agreement_weight:
                 metrics['train_sed_agreement'] = sed_training_agreement / sed_training_samples
-                metrics['train_objective'] += args.sed_agreement_weight * metrics['train_sed_agreement']
-                print(f'  SED agreement: train={metrics["train_sed_agreement"]:.6f}', flush=True)
+                weighted_agreement = args.sed_agreement_weight * metrics['train_sed_agreement']
             if args.sed_mixed_pair_weight:
                 metrics['train_sed_mixed_pair'] = sed_training_mixed_pair / sed_training_samples
-                metrics['train_objective'] += args.sed_mixed_pair_weight * metrics['train_sed_mixed_pair']
-                print(f'  SED mixed-pair: train={metrics["train_sed_mixed_pair"]:.6f}', flush=True)
+                weighted_mixed_pair = args.sed_mixed_pair_weight * metrics['train_sed_mixed_pair']
+            sed_subtotal = weighted_sed_bce + weighted_agreement + weighted_mixed_pair
+            metrics['train_objective'] += sed_subtotal
+            print(f'  Epoch {epoch + 1}/{args.epochs} SED training loss (weighted): '
+                  f'frame BCE={weighted_sed_bce:.6f}, agreement={weighted_agreement:.6f}, '
+                  f'mixed-pair={weighted_mixed_pair:.6f}, SED subtotal={sed_subtotal:.6f}', flush=True)
             metrics['sed_classes'] = {label: dict(
                 train_bce=float(sed_training_class[i] / sed_training_samples),
                 validation_bce=float(sed_validation_class[i] / len(sed_validation)),
