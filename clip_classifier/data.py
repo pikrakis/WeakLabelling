@@ -279,14 +279,15 @@ def frame_targets(record, length):
     return target
 
 
-def sed_batches(records, cache_dir, mean, std, batch_size, seed=None):
-    # Reuse the same order and feature-padding implementation as clip batches.
-    ordered = list(records)
-    if seed is not None:
-        indices = np.random.default_rng(seed).permutation(len(ordered))
-        ordered = [ordered[i] for i in indices]
-    for start in range(0, len(ordered), batch_size):
-        selected = ordered[start:start + batch_size]
+def sed_batches(records, cache_dir, mean, std, batch_size, seed=None, sampler=None):
+    # Reuse the same feature-padding implementation as clip batches.
+    indices = np.arange(len(records))
+    if seed is not None and sampler is None:
+        indices = np.random.default_rng(seed).permutation(len(records))
+    selections = (sampler.index_batches(seed) if sampler is not None else
+                  (indices[start:start + batch_size] for start in range(0, len(indices), batch_size)))
+    for selected_indices in selections:
+        selected = [records[i] for i in selected_indices]
         inputs, _ = next(batches(selected, cache_dir, mean, std, batch_size))
         targets = np.zeros((*inputs['valid_frames'].shape, len(LABELS)), dtype=np.float32)
         for index, record in enumerate(selected):

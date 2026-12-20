@@ -101,12 +101,19 @@ class SedTests(unittest.TestCase):
                 metrics['train_bce']+.3*metrics['train_sed_bce']+.2*metrics['train_sed_agreement'], places=5)
             self.assertAlmostEqual(sum(v['validation_bce'] for v in metrics['sed_classes'].values()),
                                    metrics['validation_sed_bce'], places=5)
+            # The two strong sources cover complementary classes in a balanced batch.
+            for name, labels in [('real', LABELS[:5]), ('synth', LABELS[5:])]:
+                (root/f'{name}.tsv').write_text('filename\tonset\toffset\tevent_label\n' +
+                    ''.join(f'{name}.wav\t.024\t.12\t{label}\n' for label in labels))
             sed_only_run = root/'sed-only'
             sed_only = command[:2] + [
                 '--sed-only', '--output-dir', str(sed_only_run),
                 '--validation-audio-dir', str(root), '--validation-metadata', str(root/'val.tsv'),
                 '--include-strong-real', '--strong-real-audio-dir', str(root),
                 '--strong-real-metadata', str(root/'real.tsv'), '--strong-real-task', 'sed',
+                '--include-synthetic', '--synthetic-audio-dir', str(root),
+                '--synthetic-metadata', str(root/'synth.tsv'), '--synthetic-task', 'sed',
+                '--batch-sampling', 'balanced',
                 '--sed-agreement-weight', '.2', '--epochs', '1', '--batch-size', '2',
                 '--dimension', '8', '--heads', '2', '--layers', '1', '--feedforward', '16']
             execute(sed_only)

@@ -471,6 +471,13 @@ Use `--sed-only` to train the encoder and frame classifier exclusively on strong
 sources assigned to `sed`. Omit `--audio-dir` and `--metadata` in this mode.
 Validation frame BCE controls checkpoint selection and early stopping.
 
+Add `--batch-sampling balanced` in SED-only mode to get equal positive **clip
+counts** per class in every training batch, using the union of each clip's
+strong event labels. Real and synthetic sources share the same pool. This
+does not equalize frame counts, event durations, or source proportions.
+The sampler can repeat rare clips across batches and requires a feasible
+exact balance at the requested batch size.
+
 To add prediction agreement to Transformer SED training, pass
 `--sed-agreement-weight 0.1` together with a strong source assigned to `sed`
 or `both`. The weight defaults to zero. This adds the weighted agreement

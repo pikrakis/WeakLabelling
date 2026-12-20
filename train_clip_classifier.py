@@ -248,7 +248,7 @@ def main():
                 or (args.include_strong_real and args.strong_real_task != 'sed')
                 or (args.include_synthetic and args.synthetic_task != 'sed')
                 or args.task_sampling == 'balanced'
-                or args.batch_sampling == 'balanced' or args.class_weighting == 'balanced'):
+                or args.class_weighting == 'balanced'):
             parser.error('--sed-only requires only SED sources and no clip or masked training options')
     if args.sed_hidden_units < 1:
         parser.error('--sed-hidden-units must be positive')
@@ -335,7 +335,9 @@ def main():
     if not (sed_train if args.sed_only else train) or not validation:
         parser.error('Training and validation must both contain available audio')
     try:
-        sampler = BalancedBatchSampler(train, args.batch_size) if args.batch_sampling == 'balanced' else None
+        sampling_pool = sed_train if args.sed_only else train
+        sampler = (BalancedBatchSampler(sampling_pool, args.batch_size)
+                   if args.batch_sampling == 'balanced' else None)
     except ValueError as error:
         parser.error(str(error))
     weight_statistics = (saved_config.get('class_weight_statistics') if args.resume else
@@ -353,7 +355,9 @@ def main():
     config['masked_feature_loss'] = 'MSE: mean mel bins, mean masked valid frames per clip, mean clips'
     config['masked_feature_validation'] = 'fixed masks on existing validation audio; never trained on'
     config['mask_replacement'] = 'zero in normalized feature space'
-    config['source_sampling'] = ('equal task updates anchored to clip batches; persistent shuffled auxiliary pools'
+    config['source_sampling'] = ('class-balanced SED batches based on clip-level event presence'
+                                 if args.sed_only and sampler is not None else
+                                 'equal task updates anchored to clip batches; persistent shuffled auxiliary pools'
                                  if args.task_sampling == 'balanced' else
                                  'round-robin clip/SED/masked-feature batches; exhaust each pool once (except optional balanced clip sampling)')
     config['class_weight_statistics'] = weight_statistics
@@ -587,7 +591,8 @@ def main():
         task_updates = dict(clip=0, sed=0, masked=0)
         sed_training_samples = masked_training_samples = 0
         masked_training_loss = 0.
-        clip_iterator = batches(train, cache, mean, std, args.batch_size, args.seed + epoch, sampler)
+        clip_iterator = (() if args.sed_only else
+                         batches(train, cache, mean, std, args.batch_size, args.seed + epoch, sampler))
         sed_iterator = masked_iterator = None
         if args.task_sampling == 'balanced':
             if sed_enabled:
@@ -599,7 +604,8 @@ def main():
                         args.seed + epoch, args.mask_fraction, args.mask_span_frames, shuffle=False)))
         else:
             if sed_enabled:
-                sed_iterator = sed_batches(sed_train, cache, mean, std, args.batch_size, args.seed + epoch)
+                sed_iterator = sed_batches(sed_train, cache, mean, std, args.batch_size,
+                                           args.seed + epoch, sampler=sampler if args.sed_only else None)
             if args.include_unlabeled:
                 masked_iterator = masked_batches(unlabeled_train, cache, mean, std, args.batch_size,
                     args.seed + epoch, args.mask_fraction, args.mask_span_frames)
