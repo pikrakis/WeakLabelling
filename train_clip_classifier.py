@@ -571,6 +571,8 @@ def main():
         print('Saved patience counter has reached the limit; increase --patience to continue.', flush=True)
         return
     for epoch in range(start_epoch, args.epochs):
+        if args.sed_only:
+            print(f'Epoch {epoch + 1}/{args.epochs}', flush=True)
         training_loss = 0.0
         training_weighted_loss = 0.0
         training_cross_class = 0.0
