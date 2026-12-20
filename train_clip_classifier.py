@@ -14,7 +14,8 @@ from clip_classifier.data import (FEATURE_CONFIG, LABELS, BalancedBatchSampler, 
 from clip_classifier.model import build_inspection_model, build_models
 from clip_classifier.checkpoint import load_checkpoint, save_checkpoint
 from clip_classifier.cache import DEFAULT_FEATURE_CACHE, legacy_cache_directories, reuse_legacy_features
-from clip_classifier.losses import FrequencyWeightedBCE, frequency_weight_statistics, frame_attention_agreement, frame_bce, masked_feature_mse
+from clip_classifier.losses import (FrequencyWeightedBCE, frequency_weight_statistics, frame_attention_agreement,
+                                    frame_attention_mixed_pair, frame_bce, masked_feature_mse)
 
 from clip_classifier.masked import read_unlabeled_manifest, masked_batches
 from clip_classifier.task_sampling import PersistentTaskSampler, persistent_batches, task_rounds
@@ -87,6 +88,10 @@ def main():
                         help='Weight of frame BCE: sum classes, mean valid frames per clip, mean clips')
     parser.add_argument('--sed-agreement-weight', type=float, default=0.0,
                         help='Weight of attention-based prediction agreement on strongly labeled frames')
+    parser.add_argument('--sed-mixed-pair-weight', type=float, default=0.0,
+                        help='Weight of attention-based logit ranking on opposite strong frame labels')
+    parser.add_argument('--sed-mixed-pair-margin', type=float, default=1.0,
+                        help='Required positive-minus-negative logit gap for the mixed-pair loss')
     parser.add_argument('--include-unlabeled', action='store_true',
                         help='Train masked feature prediction on unlabeled audio')
     parser.add_argument('--unlabeled-audio-dir', type=Path,
@@ -239,8 +244,13 @@ def main():
                    (args.include_synthetic and args.synthetic_task != 'clip'))
     if not math.isfinite(args.sed_agreement_weight) or args.sed_agreement_weight < 0:
         parser.error('--sed-agreement-weight must be finite and nonnegative')
-    if args.sed_agreement_weight and (not sed_enabled or args.encoder != 'transformer'):
-        parser.error('--sed-agreement-weight requires a Transformer and a strong source assigned to sed or both')
+    if not math.isfinite(args.sed_mixed_pair_weight) or args.sed_mixed_pair_weight < 0:
+        parser.error('--sed-mixed-pair-weight must be finite and nonnegative')
+    if not math.isfinite(args.sed_mixed_pair_margin) or args.sed_mixed_pair_margin <= 0:
+        parser.error('--sed-mixed-pair-margin must be finite and positive')
+    sed_pair_losses = bool(args.sed_agreement_weight or args.sed_mixed_pair_weight)
+    if sed_pair_losses and (not sed_enabled or args.encoder != 'transformer'):
+        parser.error('SED agreement and mixed-pair losses require a Transformer and a strong source assigned to sed or both')
     if args.sed_only:
         if not sed_enabled:
             parser.error('--sed-only requires a strong source assigned to sed')
@@ -523,11 +533,11 @@ def main():
         if args.sed_head == 'autoregressive':
             sed_features_view = tf.keras.Model(model.input, sed_layer.input[0])
 
-        if args.sed_agreement_weight:
+        if sed_pair_losses:
             attention_block = model.get_layer(f'transformer_{args.layers - 1}')
             prediction_tensor = (sed_layer.input[0] if args.sed_head == 'autoregressive'
                                  else sed_layer.output)
-            agreement_view = tf.keras.Model(model.input, [prediction_tensor, attention_block.input[0]])
+            pair_loss_view = tf.keras.Model(model.input, [prediction_tensor, attention_block.input[0]])
 
     def sed_terms(inputs, targets, training=False):
         if args.sed_head == 'autoregressive' and training:
@@ -542,21 +552,28 @@ def main():
     def sed_step(inputs, targets):
         with tf.GradientTape() as tape:
             agreement = tf.constant(0., tf.float32)
-            if args.sed_agreement_weight:
+            mixed_pair = tf.constant(0., tf.float32)
+            if sed_pair_losses:
                 autoregressive = args.sed_head == 'autoregressive'
-                prediction, attention_input = agreement_view(inputs, training=autoregressive)
+                prediction, attention_input = pair_loss_view(inputs, training=autoregressive)
                 valid = inputs['valid_frames']
                 logits = (sed_layer.decode(prediction, valid, targets=targets, training=True)
                           if autoregressive else prediction)
                 bce, per_class = frame_bce(targets, logits, valid)
                 pair_logits = attention_block.frame_pair_logits(tf.stop_gradient(attention_input))
-                agreement = frame_attention_agreement(targets, logits, valid, pair_logits)
+                if args.sed_agreement_weight:
+                    agreement = frame_attention_agreement(targets, logits, valid, pair_logits)
+                if args.sed_mixed_pair_weight:
+                    mixed_pair = frame_attention_mixed_pair(targets, logits, valid, pair_logits,
+                                                           args.sed_mixed_pair_margin)
             else:
                 bce, per_class, _ = sed_terms(inputs, targets, training=True)
-            loss = args.sed_loss_weight * bce + args.sed_agreement_weight * tf.cast(agreement, bce.dtype)
+            loss = (args.sed_loss_weight * bce
+                    + args.sed_agreement_weight * tf.cast(agreement, bce.dtype)
+                    + args.sed_mixed_pair_weight * tf.cast(mixed_pair, bce.dtype))
         gradients = tape.gradient(loss, model.trainable_variables)
         optimizer.apply_gradients((g, v) for g, v in zip(gradients, model.trainable_variables) if g is not None)
-        return bce, per_class, agreement
+        return bce, per_class, agreement, mixed_pair
 
     if args.include_unlabeled:
         masked_view = tf.keras.Model(model.input, model.get_layer('masked_feature_prediction').output)
@@ -586,7 +603,7 @@ def main():
         training_weighted_class_loss = np.zeros(len(LABELS), dtype=np.float64)
         training_samples = 0
         training_positive_draws = np.zeros(len(LABELS), dtype=int)
-        sed_training_loss = sed_training_agreement = 0.
+        sed_training_loss = sed_training_agreement = sed_training_mixed_pair = 0.
         sed_training_class = np.zeros(len(LABELS))
         task_updates = dict(clip=0, sed=0, masked=0)
         sed_training_samples = masked_training_samples = 0
@@ -627,7 +644,8 @@ def main():
             if sed_batch is not None:
                 task_updates['sed'] += 1
                 inputs, frame_truth = sed_batch
-                sed_loss, sed_class, agreement = sed_step(inputs, frame_truth)
+                sed_loss, sed_class, agreement, mixed_pair = sed_step(inputs, frame_truth)
+                sed_training_mixed_pair += float(mixed_pair) * len(frame_truth)
                 sed_training_agreement += float(agreement) * len(frame_truth)
                 sed_training_samples += len(frame_truth)
                 sed_training_loss += float(sed_loss) * len(frame_truth)
@@ -706,6 +724,10 @@ def main():
                 metrics['train_sed_agreement'] = sed_training_agreement / sed_training_samples
                 metrics['train_objective'] += args.sed_agreement_weight * metrics['train_sed_agreement']
                 print(f'  SED agreement: train={metrics["train_sed_agreement"]:.6f}', flush=True)
+            if args.sed_mixed_pair_weight:
+                metrics['train_sed_mixed_pair'] = sed_training_mixed_pair / sed_training_samples
+                metrics['train_objective'] += args.sed_mixed_pair_weight * metrics['train_sed_mixed_pair']
+                print(f'  SED mixed-pair: train={metrics["train_sed_mixed_pair"]:.6f}', flush=True)
             metrics['sed_classes'] = {label: dict(
                 train_bce=float(sed_training_class[i] / sed_training_samples),
                 validation_bce=float(sed_validation_class[i] / len(sed_validation)),

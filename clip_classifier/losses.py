@@ -60,16 +60,20 @@ def frame_bce(targets, logits, valid):
     return tf.reduce_mean(tf.reduce_sum(per_class, axis=-1)), tf.reduce_mean(per_class, axis=0)
 
 
+def _frame_pair_weights(valid, pair_logits):
+    pair_logits = tf.stop_gradient(tf.cast(pair_logits, tf.float32))
+    weights = tf.sigmoid(0.5 * (pair_logits + tf.linalg.matrix_transpose(pair_logits)))
+    weights = tf.where(valid[:, :, None] & valid[:, None, :], weights, 0.)
+    return tf.linalg.set_diag(weights, tf.zeros_like(tf.linalg.diag_part(weights)))
+
+
 def frame_attention_agreement(targets, logits, valid, pair_logits):
     """Average squared prediction differences weighted by detached frame affinities.
 
     Count valid distinct frame pairs only for classes annotated in both frames.
     The symmetric sum counts each pair twice in both numerator and denominator.
     """
-    pair_logits = tf.stop_gradient(tf.cast(pair_logits, tf.float32))
-    weights = tf.sigmoid(0.5 * (pair_logits + tf.linalg.matrix_transpose(pair_logits)))
-    weights = tf.where(valid[:, :, None] & valid[:, None, :], weights, 0.)
-    weights = tf.linalg.set_diag(weights, tf.zeros_like(tf.linalg.diag_part(weights)))
+    weights = _frame_pair_weights(valid, pair_logits)
     positive = tf.cast((targets > 0.5) & valid[..., None], tf.float32)
     probabilities = tf.sigmoid(tf.cast(logits, tf.float32))
     gated = positive * probabilities
@@ -78,6 +82,27 @@ def frame_attention_agreement(targets, logits, valid, pair_logits):
     denominator = tf.reduce_sum(positive * degree)
     numerator = 2. * tf.reduce_sum(gated * (probabilities * degree - tf.matmul(weights, gated)))
     return tf.math.divide_no_nan(tf.maximum(numerator, 0.), denominator)
+
+
+def frame_attention_mixed_pair(targets, logits, valid, pair_logits, margin=1.0):
+    """Attention-weighted logit ranking for opposite labels within each clip."""
+    weights = _frame_pair_weights(valid, pair_logits)
+    labels = tf.transpose(targets > 0.5, [2, 0, 1])
+    scores = tf.transpose(tf.cast(logits, tf.float32), [2, 0, 1])
+
+    def class_totals(inputs):
+        positive, score = inputs
+        # The first frame is always positive and the second always negative.
+        # This orientation counts every eligible pair once.
+        selected = positive[:, :, None] & ~positive[:, None, :]
+        class_weights = tf.where(selected, weights, 0.)
+        penalty = tf.nn.relu(margin - (score[:, :, None] - score[:, None, :]))
+        return tf.reduce_sum(class_weights * penalty), tf.reduce_sum(class_weights)
+
+    penalties, masses = tf.map_fn(class_totals, (labels, scores),
+                                  fn_output_signature=(tf.float32, tf.float32),
+                                  parallel_iterations=1)
+    return tf.math.divide_no_nan(tf.reduce_sum(penalties), tf.reduce_sum(masses))
 
 
 def masked_feature_mse(targets, predictions, masked, valid):

@@ -9,7 +9,7 @@ import numpy as np
 import soundfile as sf
 import tensorflow as tf
 from clip_classifier.data import frame_targets, LABELS, read_strong_manifest
-from clip_classifier.losses import frame_attention_agreement, frame_bce
+from clip_classifier.losses import frame_attention_agreement, frame_attention_mixed_pair, frame_bce
 from clip_classifier.model import build_models
 
 class SedTests(unittest.TestCase):
@@ -48,6 +48,22 @@ class SedTests(unittest.TestCase):
         np.testing.assert_array_equal(logits_grad.numpy()[0, 3], 0.)
         self.assertIsNone(scores_grad)
         self.assertEqual(float(frame_attention_agreement(tf.zeros_like(targets), logits, valid, scores)), 0.)
+
+    def test_mixed_pair_ranks_opposite_labels_with_detached_weights(self):
+        logits = tf.Variable([[[0.], [2.], [-1.], [50.]]])
+        labels = tf.constant([[[1.], [1.], [0.], [0.]]])
+        valid = tf.constant([[True, True, True, False]])
+        high = np.log(4.)
+        scores = tf.Variable([[[0., 0., high, 0.], [0., 0., -high, 0.],
+                               [high, -high, 0., 0.], [0., 0., 0., 0.]]], dtype=tf.float32)
+        with tf.GradientTape() as tape:
+            loss = frame_attention_mixed_pair(labels, logits, valid, scores, margin=2.)
+        logits_grad, scores_grad = tape.gradient(loss, [logits, scores])
+        self.assertAlmostEqual(float(loss), .8, places=6)
+        np.testing.assert_allclose(logits_grad.numpy().ravel(), [-.8, 0., .8, 0.], atol=1e-6)
+        self.assertIsNone(scores_grad)
+        empty = frame_attention_mixed_pair(tf.ones_like(labels), logits, valid, scores)
+        self.assertEqual(float(empty), 0.)
 
     def test_sed_updates_encoder_without_updating_clip_head(self):
         for encoder in ['transformer', 'bigru']:
@@ -114,12 +130,17 @@ class SedTests(unittest.TestCase):
                 '--include-synthetic', '--synthetic-audio-dir', str(root),
                 '--synthetic-metadata', str(root/'synth.tsv'), '--synthetic-task', 'sed',
                 '--batch-sampling', 'balanced',
-                '--sed-agreement-weight', '.2', '--epochs', '1', '--batch-size', '2',
+                '--sed-mixed-pair-weight', '.2', '--sed-mixed-pair-margin', '1.5',
+                '--epochs', '1', '--batch-size', '2',
                 '--dimension', '8', '--heads', '2', '--layers', '1', '--feedforward', '16']
             execute(sed_only)
             sed_only_metrics = json.loads((sed_only_run/'best_metrics.json').read_text())
             self.assertEqual(sed_only_metrics['task_updates'], dict(clip=0, sed=1, masked=0))
-            self.assertGreater(sed_only_metrics['train_sed_agreement'], 0)
+            self.assertGreater(sed_only_metrics['train_sed_mixed_pair'], 0)
+            self.assertNotIn('train_sed_agreement', sed_only_metrics)
+            self.assertAlmostEqual(sed_only_metrics['train_objective'],
+                sed_only_metrics['train_sed_bce'] + .2 * sed_only_metrics['train_sed_mixed_pair'],
+                places=5)
             self.assertEqual(sed_only_metrics['best_validation_bce'], sed_only_metrics['validation_sed_bce'])
             execute([sys.executable,'train_clip_classifier.py','--resume',str(sed_only_run),'--epochs','2'])
             for name in ['weak','real','synth','val']:

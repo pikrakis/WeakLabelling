@@ -492,6 +492,16 @@ enabled. The raw term is logged as `train_sed_agreement` and its weighted
 contribution is included in `train_objective`. Validation and checkpoint
 selection use the existing metrics.
 
+To compare opposite-label pairs instead, use `--sed-mixed-pair-weight 0.1`
+and optionally `--sed-mixed-pair-margin 1.0` (the default margin, in logits).
+The loss is off by default and can run independently of prediction agreement.
+For each class within a recording, pair a valid positive frame with a valid
+negative frame and penalize `max(0, margin - (positive_logit - negative_logit))`.
+Average by the sum of eligible detached attention weights, using the same final
+Transformer block scores as the agreement loss. A batch with no eligible pairs
+contributes zero. The raw training term is logged as `train_sed_mixed_pair`.
+Validation and checkpoint selection keep their existing metrics.
+
 One epoch processes the clip pool and the SED pool. Their batches alternate while
 both have batches left; the remaining batches of the longer pool then finish.
 SED sampling is shuffled, without oversampling. A `both` clip receives one
