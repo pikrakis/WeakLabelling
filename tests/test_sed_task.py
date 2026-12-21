@@ -48,6 +48,10 @@ class SedTests(unittest.TestCase):
         np.testing.assert_array_equal(logits_grad.numpy()[0, 3], 0.)
         self.assertIsNone(scores_grad)
         self.assertEqual(float(frame_attention_agreement(tf.zeros_like(targets), logits, valid, scores)), 0.)
+        negative = frame_attention_agreement(targets, logits, valid, scores, negative=True)
+        self.assertAlmostEqual(float(negative), (.2 - .3)**2, places=6)
+        no_negative = frame_attention_agreement(tf.ones_like(targets), logits, valid, scores, negative=True)
+        self.assertEqual(float(no_negative), 0.)
 
     def test_mixed_pair_ranks_opposite_labels_with_detached_weights(self):
         logits = tf.Variable([[[0.], [2.], [-1.], [50.]]])
@@ -131,6 +135,7 @@ class SedTests(unittest.TestCase):
                 '--synthetic-metadata', str(root/'synth.tsv'), '--synthetic-task', 'sed',
                 '--batch-sampling', 'balanced',
                 '--sed-mixed-pair-weight', '.2', '--sed-mixed-pair-margin', '1.5',
+                '--sed-negative-agreement-weight', '.1', '--sed-class-weighting', 'balanced',
                 '--epochs', '1', '--batch-size', '2',
                 '--dimension', '8', '--heads', '2', '--layers', '1', '--feedforward', '16']
             execute(sed_only)
@@ -138,8 +143,15 @@ class SedTests(unittest.TestCase):
             self.assertEqual(sed_only_metrics['task_updates'], dict(clip=0, sed=1, masked=0))
             self.assertGreater(sed_only_metrics['train_sed_mixed_pair'], 0)
             self.assertNotIn('train_sed_agreement', sed_only_metrics)
+            self.assertGreater(sed_only_metrics['train_sed_negative_agreement'], 0)
+            stats = json.loads((sed_only_run/'config.json').read_text())['sed_frame_weight_statistics']
+            np.testing.assert_array_equal(stats['positive_counts'], [4] * len(LABELS))
+            np.testing.assert_array_equal(stats['negative_counts'], [18] * len(LABELS))
+            np.testing.assert_allclose(np.array(stats['positive_weights']) * 4, 11)
+            np.testing.assert_allclose(np.array(stats['negative_weights']) * 18, 11)
             self.assertAlmostEqual(sed_only_metrics['train_objective'],
-                sed_only_metrics['train_sed_bce'] + .2 * sed_only_metrics['train_sed_mixed_pair'],
+                sed_only_metrics['train_sed_weighted_bce'] + .2 * sed_only_metrics['train_sed_mixed_pair']
+                + .1 * sed_only_metrics['train_sed_negative_agreement'],
                 places=5)
             self.assertEqual(sed_only_metrics['best_validation_bce'], sed_only_metrics['validation_sed_bce'])
             execute([sys.executable,'train_clip_classifier.py','--resume',str(sed_only_run),'--epochs','2'])

@@ -9,19 +9,25 @@ def frequency_weight_statistics(records, balanced=False):
         raise ValueError('Frequency weights need nonempty binary training targets')
     positive = targets.sum(axis=0)
     negative = len(targets) - positive
-    positive_weights = np.ones(targets.shape[1])
-    negative_weights = np.ones(targets.shape[1])
+    positive_weights, negative_weights = binary_frequency_weights(positive, negative, balanced)
+    return dict(training_clips=len(targets), positive_counts=positive.astype(int).tolist(),
+                negative_counts=negative.astype(int).tolist(), positive_weights=positive_weights.tolist(),
+                negative_weights=negative_weights.tolist())
+
+
+def binary_frequency_weights(positive, negative, balanced=True):
+    """Equalize aggregate positive and negative weight within each observed class."""
+    positive_weights = np.ones(len(positive))
+    negative_weights = np.ones(len(positive))
     if balanced:
         both = (positive > 0) & (negative > 0)
-        positive_weights[both] = len(targets) / (2 * positive[both])
-        negative_weights[both] = len(targets) / (2 * negative[both])
+        positive_weights[both] = (positive[both] + negative[both]) / (2 * positive[both])
+        negative_weights[both] = (positive[both] + negative[both]) / (2 * negative[both])
         # No evidence for one outcome: do not invent an infinite weight for it.
         # Keep the observed outcome at unit weight and the absent outcome at zero.
         positive_weights[positive == 0] = 0
         negative_weights[negative == 0] = 0
-    return dict(training_clips=len(targets), positive_counts=positive.astype(int).tolist(),
-                negative_counts=negative.astype(int).tolist(), positive_weights=positive_weights.tolist(),
-                negative_weights=negative_weights.tolist())
+    return positive_weights, negative_weights
 
 
 @tf.keras.utils.register_keras_serializable(package='ClipClassifier')
@@ -67,19 +73,20 @@ def _frame_pair_weights(valid, pair_logits):
     return tf.linalg.set_diag(weights, tf.zeros_like(tf.linalg.diag_part(weights)))
 
 
-def frame_attention_agreement(targets, logits, valid, pair_logits):
+def frame_attention_agreement(targets, logits, valid, pair_logits, *, negative=False):
     """Average squared prediction differences weighted by detached frame affinities.
 
-    Count valid distinct frame pairs only for classes annotated in both frames.
+    Count valid distinct frame pairs sharing a positive or negative class label.
     The symmetric sum counts each pair twice in both numerator and denominator.
     """
     weights = _frame_pair_weights(valid, pair_logits)
-    positive = tf.cast((targets > 0.5) & valid[..., None], tf.float32)
+    selected = targets <= 0.5 if negative else targets > 0.5
+    eligible = tf.cast(selected & valid[..., None], tf.float32)
     probabilities = tf.sigmoid(tf.cast(logits, tf.float32))
-    gated = positive * probabilities
+    gated = eligible * probabilities
     # Expand (p_i-p_j)^2 using matrix products instead of forming [B,T,T,C].
-    degree = tf.matmul(weights, positive)
-    denominator = tf.reduce_sum(positive * degree)
+    degree = tf.matmul(weights, eligible)
+    denominator = tf.reduce_sum(eligible * degree)
     numerator = 2. * tf.reduce_sum(gated * (probabilities * degree - tf.matmul(weights, gated)))
     return tf.math.divide_no_nan(tf.maximum(numerator, 0.), denominator)
 

@@ -10,11 +10,12 @@ import numpy as np
 import tensorflow as tf
 
 from clip_classifier.data import (FEATURE_CONFIG, LABELS, BalancedBatchSampler, add_training_sources, batches, read_manifest,
-                                  training_statistics, read_strong_manifest, sed_batches)
+                                  training_statistics, read_strong_manifest, sed_batches, strong_frame_counts)
 from clip_classifier.model import build_inspection_model, build_models
 from clip_classifier.checkpoint import load_checkpoint, save_checkpoint
 from clip_classifier.cache import DEFAULT_FEATURE_CACHE, legacy_cache_directories, reuse_legacy_features
-from clip_classifier.losses import (FrequencyWeightedBCE, frequency_weight_statistics, frame_attention_agreement,
+from clip_classifier.losses import (FrequencyWeightedBCE, binary_frequency_weights, frequency_weight_statistics,
+                                    frame_attention_agreement,
                                     frame_attention_mixed_pair, frame_bce, masked_feature_mse)
 
 from clip_classifier.masked import read_unlabeled_manifest, masked_batches
@@ -86,8 +87,12 @@ def main():
                         help='GRU units in autoregressive SED decoder (default: 128)')
     parser.add_argument('--sed-loss-weight', type=float, default=1.0,
                         help='Weight of frame BCE: sum classes, mean valid frames per clip, mean clips')
+    parser.add_argument('--sed-class-weighting', choices=['none', 'balanced'], default='none',
+                        help='Weight positive and negative SED BCE by strong training frame counts')
     parser.add_argument('--sed-agreement-weight', type=float, default=0.0,
                         help='Weight of attention-based prediction agreement on strongly labeled frames')
+    parser.add_argument('--sed-negative-agreement-weight', type=float, default=0.0,
+                        help='Weight of attention-based prediction agreement between negative strong frame labels')
     parser.add_argument('--sed-mixed-pair-weight', type=float, default=0.0,
                         help='Weight of attention-based logit ranking on opposite strong frame labels')
     parser.add_argument('--sed-mixed-pair-margin', type=float, default=1.0,
@@ -248,9 +253,14 @@ def main():
         parser.error('--sed-mixed-pair-weight must be finite and nonnegative')
     if not math.isfinite(args.sed_mixed_pair_margin) or args.sed_mixed_pair_margin <= 0:
         parser.error('--sed-mixed-pair-margin must be finite and positive')
-    sed_pair_losses = bool(args.sed_agreement_weight or args.sed_mixed_pair_weight)
+    if not math.isfinite(args.sed_negative_agreement_weight) or args.sed_negative_agreement_weight < 0:
+        parser.error('--sed-negative-agreement-weight must be finite and nonnegative')
+    sed_pair_losses = bool(args.sed_agreement_weight or args.sed_negative_agreement_weight
+                           or args.sed_mixed_pair_weight)
     if sed_pair_losses and (not sed_enabled or args.encoder != 'transformer'):
         parser.error('SED agreement and mixed-pair losses require a Transformer and a strong source assigned to sed or both')
+    if args.sed_class_weighting != 'none' and not sed_enabled:
+        parser.error('--sed-class-weighting balanced requires a strong source assigned to sed or both')
     if args.sed_only:
         if not sed_enabled:
             parser.error('--sed-only requires a strong source assigned to sed')
@@ -360,7 +370,9 @@ def main():
     config['training_source_counts'] = dict(Counter(record.get('source', 'weak') for record in train))
     config['sed_training_source_counts'] = dict(Counter(r['source'] for r in sed_train))
     config['sed_loss_reduction'] = 'sum_classes_mean_valid_frames_per_clip_mean_clips'
-    config['sed_class_weighting'] = 'none'
+    config['sed_class_weighting'] = args.sed_class_weighting
+    if args.sed_class_weighting == 'balanced':
+        config['sed_weighted_bce_reduction'] = 'sum_classes_and_valid_frames_divide_by_batch_size_times_mean_training_frames'
     config['unlabeled_training_clips'] = len(unlabeled_train)
     config['masked_feature_loss'] = 'MSE: mean mel bins, mean masked valid frames per clip, mean clips'
     config['masked_feature_validation'] = 'fixed masks on existing validation audio; never trained on'
@@ -391,7 +403,7 @@ def main():
               f'loss weight={args.masked_feature_weight:g}', flush=True)
     if sed_enabled:
         print(f'SED training sources: {config["sed_training_source_counts"]}; '
-              f'loss weight={args.sed_loss_weight}; frame BCE is unweighted', flush=True)
+              f'loss weight={args.sed_loss_weight}; frame BCE weighting={args.sed_class_weighting}', flush=True)
     if args.class_weighting == 'balanced':
         if weight_statistics is None:
             parser.error('Saved frequency-weighting statistics are missing')
@@ -421,6 +433,27 @@ def main():
     imported = reuse_legacy_features(cache, legacy_directories)
     print(f'Legacy feature cache reuse: {imported["linked"]} hard-linked (no duplicate feature data), '
           f'{imported["copied"]} copied across filesystems; originals retained.', flush=True)
+    sed_weighted_bce = None
+    if args.sed_class_weighting == 'balanced':
+        if args.resume:
+            frame_statistics = saved_config.get('sed_frame_weight_statistics')
+            if frame_statistics is None:
+                parser.error('Saved SED frame weighting statistics are missing')
+        else:
+            positive, negative = strong_frame_counts(sed_train, cache)
+            pos_weights, neg_weights = binary_frequency_weights(positive, negative)
+            frame_statistics = dict(positive_counts=positive.tolist(), negative_counts=negative.tolist(),
+                                    positive_weights=pos_weights.tolist(), negative_weights=neg_weights.tolist(),
+                                    frames_per_clip=int(positive[0] + negative[0]) / len(sed_train))
+            config['sed_frame_weight_statistics'] = frame_statistics
+            (args.output_dir / 'config.json').write_text(json.dumps(config, indent=2))
+        sed_weighted_bce = FrequencyWeightedBCE(frame_statistics['positive_weights'],
+                                               frame_statistics['negative_weights'])
+        print('SED training frame counts (positive / negative):', flush=True)
+        for label, pos, neg in zip(LABELS, frame_statistics['positive_counts'],
+                                   frame_statistics['negative_counts']):
+            print(f'  {label}: {pos} / {neg}', flush=True)
+
     if args.resume:
         statistics = np.load(args.output_dir / 'normalization.npz', allow_pickle=False)
         mean, std = statistics['mean'], statistics['std']
@@ -552,6 +585,7 @@ def main():
     def sed_step(inputs, targets):
         with tf.GradientTape() as tape:
             agreement = tf.constant(0., tf.float32)
+            negative_agreement = tf.constant(0., tf.float32)
             mixed_pair = tf.constant(0., tf.float32)
             if sed_pair_losses:
                 autoregressive = args.sed_head == 'autoregressive'
@@ -563,17 +597,28 @@ def main():
                 pair_logits = attention_block.frame_pair_logits(tf.stop_gradient(attention_input))
                 if args.sed_agreement_weight:
                     agreement = frame_attention_agreement(targets, logits, valid, pair_logits)
+                if args.sed_negative_agreement_weight:
+                    negative_agreement = frame_attention_agreement(
+                        targets, logits, valid, pair_logits, negative=True)
                 if args.sed_mixed_pair_weight:
                     mixed_pair = frame_attention_mixed_pair(targets, logits, valid, pair_logits,
                                                            args.sed_mixed_pair_margin)
             else:
-                bce, per_class, _ = sed_terms(inputs, targets, training=True)
-            loss = (args.sed_loss_weight * bce
+                bce, per_class, logits = sed_terms(inputs, targets, training=True)
+            training_bce = bce
+            if sed_weighted_bce is not None:
+                terms = sed_weighted_bce.elementwise(targets, logits)
+                terms = tf.where(inputs['valid_frames'][..., None], terms, 0.)
+                normalizer = (tf.cast(tf.shape(terms)[0], terms.dtype)
+                              * tf.cast(frame_statistics['frames_per_clip'], terms.dtype))
+                training_bce = tf.reduce_sum(terms) / normalizer
+            loss = (args.sed_loss_weight * training_bce
                     + args.sed_agreement_weight * tf.cast(agreement, bce.dtype)
+                    + args.sed_negative_agreement_weight * tf.cast(negative_agreement, bce.dtype)
                     + args.sed_mixed_pair_weight * tf.cast(mixed_pair, bce.dtype))
         gradients = tape.gradient(loss, model.trainable_variables)
         optimizer.apply_gradients((g, v) for g, v in zip(gradients, model.trainable_variables) if g is not None)
-        return bce, per_class, agreement, mixed_pair
+        return bce, per_class, training_bce, agreement, negative_agreement, mixed_pair
 
     if args.include_unlabeled:
         masked_view = tf.keras.Model(model.input, model.get_layer('masked_feature_prediction').output)
@@ -604,6 +649,7 @@ def main():
         training_samples = 0
         training_positive_draws = np.zeros(len(LABELS), dtype=int)
         sed_training_loss = sed_training_agreement = sed_training_mixed_pair = 0.
+        sed_training_negative_agreement = sed_training_weighted_bce = 0.
         sed_training_class = np.zeros(len(LABELS))
         task_updates = dict(clip=0, sed=0, masked=0)
         sed_training_samples = masked_training_samples = 0
@@ -644,7 +690,10 @@ def main():
             if sed_batch is not None:
                 task_updates['sed'] += 1
                 inputs, frame_truth = sed_batch
-                sed_loss, sed_class, agreement, mixed_pair = sed_step(inputs, frame_truth)
+                (sed_loss, sed_class, training_bce, agreement, negative_agreement,
+                 mixed_pair) = sed_step(inputs, frame_truth)
+                sed_training_weighted_bce += float(training_bce) * len(frame_truth)
+                sed_training_negative_agreement += float(negative_agreement) * len(frame_truth)
                 sed_training_mixed_pair += float(mixed_pair) * len(frame_truth)
                 sed_training_agreement += float(agreement) * len(frame_truth)
                 sed_training_samples += len(frame_truth)
@@ -718,9 +767,11 @@ def main():
         if sed_enabled:
             metrics['train_sed_bce'] = sed_training_loss / sed_training_samples
             metrics['validation_sed_bce'] = sed_validation_loss / len(sed_validation)
-            weighted_sed_bce = args.sed_loss_weight * metrics['train_sed_bce']
+            metrics['train_sed_weighted_bce'] = sed_training_weighted_bce / sed_training_samples
+            weighted_sed_bce = args.sed_loss_weight * metrics['train_sed_weighted_bce']
             weighted_agreement = 0.
             weighted_mixed_pair = 0.
+            weighted_negative_agreement = 0.
             metrics['validation_objective'] += args.sed_loss_weight * metrics['validation_sed_bce']
             if args.sed_agreement_weight:
                 metrics['train_sed_agreement'] = sed_training_agreement / sed_training_samples
@@ -728,10 +779,16 @@ def main():
             if args.sed_mixed_pair_weight:
                 metrics['train_sed_mixed_pair'] = sed_training_mixed_pair / sed_training_samples
                 weighted_mixed_pair = args.sed_mixed_pair_weight * metrics['train_sed_mixed_pair']
-            sed_subtotal = weighted_sed_bce + weighted_agreement + weighted_mixed_pair
+            if args.sed_negative_agreement_weight:
+                metrics['train_sed_negative_agreement'] = sed_training_negative_agreement / sed_training_samples
+                weighted_negative_agreement = (args.sed_negative_agreement_weight
+                                               * metrics['train_sed_negative_agreement'])
+            sed_subtotal = (weighted_sed_bce + weighted_agreement + weighted_negative_agreement
+                            + weighted_mixed_pair)
             metrics['train_objective'] += sed_subtotal
             print(f'  Epoch {epoch + 1}/{args.epochs} SED training loss (weighted): '
                   f'frame BCE={weighted_sed_bce:.6f}, agreement={weighted_agreement:.6f}, '
+                  f'negative agreement={weighted_negative_agreement:.6f}, '
                   f'mixed-pair={weighted_mixed_pair:.6f}, SED subtotal={sed_subtotal:.6f}', flush=True)
             metrics['sed_classes'] = {label: dict(
                 train_bce=float(sed_training_class[i] / sed_training_samples),

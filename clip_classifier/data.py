@@ -279,6 +279,19 @@ def frame_targets(record, length):
     return target
 
 
+def strong_frame_counts(records, cache_dir):
+    """Count class presences on the same valid frames used by SED training."""
+    positive = np.zeros(len(LABELS), dtype=np.int64)
+    total = 0
+    for record in records:
+        length = len(extract_features(record['path'], cache_dir))
+        positive += frame_targets(record, length).sum(axis=0, dtype=np.int64)
+        total += length
+    if not total:
+        raise ValueError('Frame weighting requires nonempty strongly annotated training audio')
+    return positive, total - positive
+
+
 def sed_batches(records, cache_dir, mean, std, batch_size, seed=None, sampler=None):
     # Reuse the same feature-padding implementation as clip batches.
     indices = np.arange(len(records))

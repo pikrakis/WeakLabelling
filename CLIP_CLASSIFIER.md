@@ -464,8 +464,18 @@ offset. Overlapping classes and multiple intervals are preserved. Events beyond
 the available audio simply have no target frames outside that audio.
 SED BCE sums over classes, averages valid frames within each clip, then averages
 clips; padded frames contribute neither loss nor metrics. `--sed-loss-weight`
-(default 1, finite and positive) scales this loss. SED BCE is unweighted;
-`--class-weighting` and `--batch-sampling` continue to apply only to clip training.
+(default 1, finite and positive) scales this loss. SED BCE is unweighted by
+default. The `--class-weighting` flag controls clip BCE.
+
+To balance SED frame BCE, pass `--sed-class-weighting balanced`. This counts
+positive and negative valid frames per class over the strong training pool.
+If a class has P positive and N negative frames, its positive weight is
+`(P+N)/(2P)` and its negative weight is `(P+N)/(2N)`. If only one outcome
+occurs, it gets weight 1. The weighted training loss sums valid weighted
+frame/class terms and divides by batch size times the training pool's mean
+frame count per clip. Counts and weights are saved in the run configuration
+and reused on resume. The weighted BCE is logged in `train_sed_weighted_bce`.
+Validation BCE and all three pair losses keep their own reductions.
 
 Use `--sed-only` to train the encoder and frame classifier exclusively on strong
 sources assigned to `sed`. Omit `--audio-dir` and `--metadata` in this mode.
@@ -501,6 +511,14 @@ Average by the sum of eligible detached attention weights, using the same final
 Transformer block scores as the agreement loss. A batch with no eligible pairs
 contributes zero. The raw training term is logged as `train_sed_mixed_pair`.
 Validation and checkpoint selection keep their existing metrics.
+
+Use `--sed-negative-agreement-weight 0.1` to also encourage agreement where
+both frames are annotated as negative for the same class. This option defaults
+to zero and can be enabled independently. It uses squared differences of
+sigmoid probabilities and the same detached attention affinities, with its own
+normalization over negative pairs. The raw term is logged as
+`train_sed_negative_agreement`, and the epoch summary prints its weighted
+contribution alongside the other SED terms.
 
 One epoch processes the clip pool and the SED pool. Their batches alternate while
 both have batches left; the remaining batches of the longer pool then finish.
