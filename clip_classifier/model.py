@@ -1,6 +1,8 @@
 """Transformer or bidirectional GRU with configurable class attention pooling."""
-import tensorflow as tf
+from contextlib import nullcontext
 import math
+
+import tensorflow as tf
 
 
 @tf.keras.utils.register_keras_serializable(package='ClipClassifier')
@@ -17,9 +19,33 @@ class PositionEncoding(tf.keras.layers.Layer):
 
 
 @tf.keras.utils.register_keras_serializable(package='ClipClassifier')
+class DevicePlacedLayer(tf.keras.layers.Wrapper):
+    """Build and execute a single-input layer on a saved TensorFlow device."""
+
+    def __init__(self, layer, device, **kwargs):
+        super().__init__(layer, **kwargs)
+        self.device = device
+
+    def build(self, input_shape):
+        with tf.device(self.device):
+            super().build(input_shape)
+
+    def call(self, inputs):
+        with tf.device(self.device):
+            return self.layer(inputs)
+
+    def get_config(self):
+        config = super().get_config()
+        # Defer the inner build to this wrapper so restore uses the same device.
+        config['layer'].pop('build_config', None)
+        return dict(config, device=self.device)
+
+
+@tf.keras.utils.register_keras_serializable(package='ClipClassifier')
 class TransformerBlock(tf.keras.layers.Layer):
-    def __init__(self, dimension, heads, feedforward, dropout=0.1, **kwargs):
+    def __init__(self, dimension, heads, feedforward, dropout=0.1, device=None, **kwargs):
         super().__init__(**kwargs)
+        self.device = device
         self.dimension, self.heads = dimension, heads
         self.feedforward, self.dropout_rate = feedforward, dropout
         self.norm1 = tf.keras.layers.LayerNormalization(epsilon=1e-6)
@@ -33,36 +59,39 @@ class TransformerBlock(tf.keras.layers.Layer):
         self.drop2 = tf.keras.layers.Dropout(dropout)
 
     def build(self, input_shape):
-        shape = input_shape[0]
-        self.norm1.build(shape)
-        self.norm2.build(shape)
-        self.attention.build(shape, shape)
-        self.ffn.build(shape)
-        super().build(input_shape)
+        with (tf.device(self.device) if self.device is not None else nullcontext()):
+            shape = input_shape[0]
+            self.norm1.build(shape)
+            self.norm2.build(shape)
+            self.attention.build(shape, shape)
+            self.ffn.build(shape)
+            super().build(input_shape)
 
     def call(self, inputs, training=None):
-        features, valid = inputs
-        hidden = self.norm1(features)
-        attended = self.attention(hidden, hidden, attention_mask=valid[:, None, :], training=training)
-        hidden = features + self.drop1(attended, training=training)
-        hidden = hidden + self.drop2(self.ffn(self.norm2(hidden), training=training), training=training)
-        return tf.where(valid[..., None], hidden, tf.zeros_like(hidden))
+        with (tf.device(self.device) if self.device is not None else nullcontext()):
+            features, valid = inputs
+            hidden = self.norm1(features)
+            attended = self.attention(hidden, hidden, attention_mask=valid[:, None, :], training=training)
+            hidden = features + self.drop1(attended, training=training)
+            hidden = hidden + self.drop2(self.ffn(self.norm2(hidden), training=training), training=training)
+            return tf.where(valid[..., None], hidden, tf.zeros_like(hidden))
 
     def frame_pair_logits(self, features):
         """Mean pre-softmax self-attention logits over heads, before padding masks."""
-        hidden = self.norm1(features)
-        queries = tf.cast(self.attention.query_dense(hidden), tf.float32)
-        keys = tf.cast(self.attention.key_dense(hidden), tf.float32)
-        # Flatten heads so one matmul sums the dot products without a [B,H,T,T] tensor.
-        shape = tf.shape(hidden)
-        queries = tf.reshape(queries, [shape[0], shape[1], self.dimension])
-        keys = tf.reshape(keys, [shape[0], shape[1], self.dimension])
-        scale = self.heads * (self.dimension // self.heads) ** 0.5
-        return tf.matmul(queries, keys, transpose_b=True) / scale
+        with (tf.device(self.device) if self.device is not None else nullcontext()):
+            hidden = self.norm1(features)
+            queries = tf.cast(self.attention.query_dense(hidden), tf.float32)
+            keys = tf.cast(self.attention.key_dense(hidden), tf.float32)
+            # Flatten heads so one matmul sums the dot products without a [B,H,T,T] tensor.
+            shape = tf.shape(hidden)
+            queries = tf.reshape(queries, [shape[0], shape[1], self.dimension])
+            keys = tf.reshape(keys, [shape[0], shape[1], self.dimension])
+            scale = self.heads * (self.dimension // self.heads) ** 0.5
+            return tf.matmul(queries, keys, transpose_b=True) / scale
 
     def get_config(self):
         return dict(super().get_config(), dimension=self.dimension, heads=self.heads,
-                    feedforward=self.feedforward, dropout=self.dropout_rate)
+                    feedforward=self.feedforward, dropout=self.dropout_rate, device=self.device)
 
 
 @tf.keras.utils.register_keras_serializable(package='ClipClassifier')
@@ -575,7 +604,7 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
                  sed_decoder='linear', sed_hidden_units=128, context_source='encoder',
                  input_context_pooling='linear_power', input_std=None, query_dictionary_size=0,
                  pooling='attention', selection_threshold=0.5, selection_hidden_units=128,
-                 selection_continuity_weight=0.0):
+                 selection_continuity_weight=0.0, transformer_devices=None):
     """Return classifier and an inspection model sharing all parameters.
 
     For input contexts, input_std must match the per-bin standard deviations
@@ -599,18 +628,35 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
         raise ValueError('Transformer needs positive heads/feedforward and dimension divisible by heads')
     if encoder == 'bigru' and dimension % 2:
         raise ValueError('BiGRU dimension must be even: half the units run in each direction')
+    if transformer_devices is not None:
+        if encoder != 'transformer' or not sed_head or sed_decoder != 'linear':
+            raise ValueError('Transformer device placement requires a Transformer and a linear SED head')
+        if len(transformer_devices) != layers:
+            raise ValueError('Specify one device for each Transformer block')
+
+    def place(layer, name, device):
+        if device is None:
+            return layer
+        return DevicePlacedLayer(layer, device, name=name)
+
+    first_device = transformer_devices[0] if transformer_devices is not None else None
+    last_device = transformer_devices[-1] if transformer_devices is not None else None
     inputs = tf.keras.Input(shape=(None, features), name='features')
     valid = tf.keras.Input(shape=(None,), dtype='bool', name='valid_frames')
-    hidden = tf.keras.layers.Dense(dimension, name='feature_projection')(inputs)
+    hidden = place(tf.keras.layers.Dense(dimension, name='feature_projection'),
+                   'feature_projection', first_device)(inputs)
     if encoder == 'transformer':
-        hidden = PositionEncoding(name='position_encoding')([hidden, valid])
+        hidden = place(PositionEncoding(name='position_encoding'), 'position_encoding',
+                       first_device)([hidden, valid])
         for index in range(layers):
-            hidden = TransformerBlock(dimension, heads, feedforward, dropout,
+            device = transformer_devices[index] if transformer_devices is not None else None
+            hidden = TransformerBlock(dimension, heads, feedforward, dropout, device=device,
                                       name=f'transformer_{index}')([hidden, valid])
     else:
         for index in range(layers):
             hidden = BiGRUBlock(dimension, dropout, name=f'bigru_{index}')([hidden, valid])
-    hidden = tf.keras.layers.LayerNormalization(epsilon=1e-6, name='encoder_output')(hidden)
+    hidden = place(tf.keras.layers.LayerNormalization(epsilon=1e-6, name='encoder_output'),
+                   'encoder_output', last_device)(hidden)
     # Label order in this project is Speech, then the nine other event classes.
     attention_classes = classes if speech_head == 'attention' else classes - 1
     if pooling not in ('attention', 'selected_sequence'):
@@ -645,7 +691,8 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
         if sed_decoder == 'autoregressive':
             outputs.append(AutoregressiveSED(classes, sed_hidden_units, name='sed_logits')([hidden, valid]))
         else:
-            outputs.append(tf.keras.layers.Dense(classes, name='sed_logits')(hidden))
+            outputs.append(place(tf.keras.layers.Dense(classes, name='sed_logits'),
+                                 'sed_logits', last_device)(hidden))
     if masked_feature_head:
         if masked_hidden_units < 1:
             raise ValueError('masked_hidden_units must be positive')

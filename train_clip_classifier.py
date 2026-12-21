@@ -4,6 +4,7 @@ import json
 import sys
 import math
 from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -149,6 +150,8 @@ def main():
     parser.add_argument('--attention-smoothness-weight', type=float, default=0.0,
                         help='Weight of squared adjacent attention differences (default: 0, disabled)')
     parser.add_argument('--layers', type=int, default=2)
+    parser.add_argument('--transformer-gpu-split', type=int,
+                        help='Put this many initial Transformer blocks on GPU 0 and the rest on GPU 1')
     parser.add_argument('--feedforward', type=int, default=512)
     parser.add_argument('--dropout', type=float, default=0.1)
     parser.add_argument('--seed', type=int, default=42)
@@ -276,6 +279,24 @@ def main():
         parser.error('--sed-head autoregressive requires an included dataset assigned to sed or both')
     if sed_enabled and not args.validation_metadata:
         parser.error('SED requires explicit validation metadata with onset/offset annotations')
+    transformer_devices = None
+    if args.transformer_gpu_split is not None:
+        split = args.transformer_gpu_split
+        if not args.sed_only or args.encoder != 'transformer' or args.sed_head != 'linear':
+            parser.error('--transformer-gpu-split requires --sed-only, a Transformer and --sed-head linear')
+        if not 0 < split < args.layers:
+            parser.error('--transformer-gpu-split must leave at least one Transformer block on each GPU')
+        physical_gpus = tf.config.list_physical_devices('GPU')
+        if len(physical_gpus) != 2:
+            parser.error('--transformer-gpu-split requires exactly two visible GPUs (set CUDA_VISIBLE_DEVICES)')
+        try:
+            for gpu in physical_gpus:
+                tf.config.experimental.set_memory_growth(gpu, True)
+        except RuntimeError as error:
+            parser.error(f'Cannot configure GPU memory growth before training: {error}')
+        transformer_devices = ['/GPU:0'] * split + ['/GPU:1'] * (args.layers - split)
+        print(f'Transformer blocks: {split} on GPU 0, {args.layers - split} on GPU 1; '
+              'linear SED head and losses on GPU 1', flush=True)
     tf.keras.utils.set_random_seed(args.seed)
     tf.config.experimental.enable_op_determinism()
     if args.resume:
@@ -500,7 +521,8 @@ def main():
                                 speech_head=args.speech_head, speech_hidden_units=args.speech_hidden_units,
                                 sed_head=sed_enabled, masked_feature_head=args.include_unlabeled,
                                 masked_hidden_units=args.masked_hidden_units,
-                                sed_decoder=args.sed_head, sed_hidden_units=args.sed_hidden_units)
+                                sed_decoder=args.sed_head, sed_hidden_units=args.sed_hidden_units,
+                                transformer_devices=transformer_devices)
         if pretrained is not None:
             from clip_classifier.pretraining import encoder_view
             encoder_view(model).set_weights(pretrained.get_weights())
@@ -572,18 +594,22 @@ def main():
                                  else sed_layer.output)
             pair_loss_view = tf.keras.Model(model.input, [prediction_tensor, attention_block.input[0]])
 
+    def sed_loss_scope():
+        return tf.device(transformer_devices[-1]) if transformer_devices else nullcontext()
+
     def sed_terms(inputs, targets, training=False):
         if args.sed_head == 'autoregressive' and training:
             features = sed_features_view(inputs, training=True)
             logits = sed_layer.decode(features, inputs['valid_frames'], targets=targets, training=True)
         else:
             logits = sed_view(inputs, training=False)
-        bce, per_class = frame_bce(targets, logits, inputs['valid_frames'])
+        with sed_loss_scope():
+            bce, per_class = frame_bce(targets, logits, inputs['valid_frames'])
         return bce, per_class, logits
 
     @tf.function(reduce_retracing=True)
     def sed_step(inputs, targets):
-        with tf.GradientTape() as tape:
+        with sed_loss_scope(), tf.GradientTape() as tape:
             agreement = tf.constant(0., tf.float32)
             negative_agreement = tf.constant(0., tf.float32)
             mixed_pair = tf.constant(0., tf.float32)

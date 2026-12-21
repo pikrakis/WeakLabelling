@@ -488,6 +488,16 @@ does not equalize frame counts, event durations, or source proportions.
 The sampler can repeat rare clips across batches and requires a feasible
 exact balance at the requested batch size.
 
+To split one SED-only Transformer across two GPUs, expose exactly two
+devices with `CUDA_VISIBLE_DEVICES=0,1` and add `--transformer-gpu-split 2`
+for a four-block encoder and `--sed-head linear`. The input projection and
+first two blocks run on visible GPU 0. The remaining blocks, linear SED head
+and losses run on visible GPU 1. The entire batch passes through both stages
+and the optimizer makes one update per batch. This is sequential model
+parallelism, so the two stages mostly take turns. The final block's
+frame-pair tensors still have to fit on GPU 1. Resume uses the saved split
+and requires the same two visible device slots.
+
 To add prediction agreement to Transformer SED training, pass
 `--sed-agreement-weight 0.1` together with a strong source assigned to `sed`
 or `both`. The weight defaults to zero. This adds the weighted agreement
