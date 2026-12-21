@@ -161,6 +161,7 @@ def run_masked_pretraining(args, parser):
         np.savez(args.output_dir / 'normalization.npz', mean=mean, std=std)
         try:
             base, _ = build_models(**{key: getattr(args,key) for key in ENCODER_SETTINGS},
+                                   attention_distance_bias=args.attention_distance_bias,
                                    masked_feature_head=True, masked_hidden_units=args.masked_hidden_units)
         except ValueError as error:
             parser.error(str(error))

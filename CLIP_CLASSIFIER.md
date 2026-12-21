@@ -498,6 +498,14 @@ parallelism, so the two stages mostly take turns. The final block's
 frame-pair tensors still have to fit on GPU 1. Resume uses the saved split
 and requires the same two visible device slots.
 
+For proximity in Transformer encoder attention, add
+`--attention-distance-bias 0.05`. Each head subtracts
+`strength * abs(query_frame - key_frame)` before softmax.
+A strength of zero (the default) uses standard attention. The penalty is
+symmetric in time and measured per frame. The SED pair losses continue to use
+raw query–key scores without the distance penalty. This bias uses dense
+attention and retains the existing padding mask.
+
 To add prediction agreement to Transformer SED training, pass
 `--sed-agreement-weight 0.1` together with a strong source assigned to `sed`
 or `both`. The weight defaults to zero. This adds the weighted agreement

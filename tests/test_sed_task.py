@@ -10,9 +10,27 @@ import soundfile as sf
 import tensorflow as tf
 from clip_classifier.data import frame_targets, LABELS, read_strong_manifest
 from clip_classifier.losses import frame_attention_agreement, frame_attention_mixed_pair, frame_bce
-from clip_classifier.model import build_models
+from clip_classifier.model import TransformerBlock, build_models
 
 class SedTests(unittest.TestCase):
+    def test_encoder_distance_bias_preserves_raw_pair_logits(self):
+        features = tf.reshape(tf.range(32, dtype=tf.float32), (1, 4, 8))
+        valid = tf.constant([[True, True, True, False]])
+        plain = TransformerBlock(8, 2, 16, dropout=0.)
+        biased = TransformerBlock(8, 2, 16, dropout=0., attention_distance_bias=0.5)
+        plain([features, valid])
+        biased([features, valid])
+        biased.set_weights(plain.get_weights())
+        np.testing.assert_allclose(biased.frame_pair_logits(features),
+                                   plain.frame_pair_logits(features), atol=1e-6)
+        zeros = tf.zeros_like(features)
+        _, attention = biased.attention(zeros, zeros, attention_mask=valid[:, None, :],
+                                        return_attention_scores=True)
+        for t in range(3):
+            expected = np.exp(-0.5 * abs(t - np.arange(3)))
+            np.testing.assert_allclose(attention[0, 0, t, :3], expected / expected.sum(), atol=1e-6)
+        np.testing.assert_array_equal(attention[..., 3], 0.)
+
     def test_frame_alignment_and_overlap(self):
         record = dict(events=[dict(onset=.024, offset=.072, label='Dog'),
                               dict(onset=.048, offset=.096, label='Cat')])
@@ -136,6 +154,7 @@ class SedTests(unittest.TestCase):
                 '--batch-sampling', 'balanced',
                 '--sed-mixed-pair-weight', '.2', '--sed-mixed-pair-margin', '1.5',
                 '--sed-negative-agreement-weight', '.1', '--sed-class-weighting', 'balanced',
+                '--attention-distance-bias', '.05',
                 '--epochs', '1', '--batch-size', '2',
                 '--dimension', '8', '--heads', '2', '--layers', '1', '--feedforward', '16']
             execute(sed_only)

@@ -42,16 +42,50 @@ class DevicePlacedLayer(tf.keras.layers.Wrapper):
 
 
 @tf.keras.utils.register_keras_serializable(package='ClipClassifier')
+class DistanceBiasedAttention(tf.keras.layers.MultiHeadAttention):
+    """Add a symmetric per-frame distance penalty before attention softmax."""
+
+    def __init__(self, distance_bias, **kwargs):
+        super().__init__(**kwargs)
+        self.distance_bias = distance_bias
+
+    def _compute_attention(self, query, key, value, attention_mask=None,
+                           training=None, return_attention_scores=False,
+                           use_causal_mask=False):
+        query_positions = tf.range(tf.shape(query)[1])[:, None]
+        key_positions = tf.range(tf.shape(key)[1])[None, :]
+        distance = tf.abs(query_positions - key_positions)
+        scaled_query = query * tf.cast(self._inverse_sqrt_key_dim, query.dtype)
+        scores = tf.einsum('bqhd,bkhd->bhqk', scaled_query, key)
+        scores -= tf.cast(self.distance_bias, scores.dtype) * tf.cast(distance, scores.dtype)
+        if use_causal_mask:
+            causal = (key_positions <= query_positions)[None, :, :]
+            attention_mask = causal if attention_mask is None else attention_mask & causal
+        probabilities = self._masked_softmax(scores, attention_mask)
+        context_weights = self._dropout_layer(probabilities, training=training)
+        return tf.einsum('bhqk,bkhd->bqhd', context_weights, value), probabilities
+
+    def get_config(self):
+        return dict(super().get_config(), distance_bias=self.distance_bias)
+
+
+@tf.keras.utils.register_keras_serializable(package='ClipClassifier')
 class TransformerBlock(tf.keras.layers.Layer):
-    def __init__(self, dimension, heads, feedforward, dropout=0.1, device=None, **kwargs):
+    def __init__(self, dimension, heads, feedforward, dropout=0.1, device=None, attention_distance_bias=0.0, **kwargs):
         super().__init__(**kwargs)
         self.device = device
         self.dimension, self.heads = dimension, heads
         self.feedforward, self.dropout_rate = feedforward, dropout
         self.norm1 = tf.keras.layers.LayerNormalization(epsilon=1e-6)
         self.norm2 = tf.keras.layers.LayerNormalization(epsilon=1e-6)
-        self.attention = tf.keras.layers.MultiHeadAttention(
-            num_heads=heads, key_dim=dimension // heads, dropout=dropout)
+        if not math.isfinite(attention_distance_bias) or attention_distance_bias < 0:
+            raise ValueError('Attention distance bias must be finite and nonnegative')
+        self.attention_distance_bias = attention_distance_bias
+        attention_kwargs = dict(num_heads=heads, key_dim=dimension // heads, dropout=dropout)
+        if attention_distance_bias:
+            self.attention = DistanceBiasedAttention(attention_distance_bias, **attention_kwargs)
+        else:
+            self.attention = tf.keras.layers.MultiHeadAttention(**attention_kwargs)
         self.ffn = tf.keras.Sequential([
             tf.keras.layers.Dense(feedforward, activation='gelu'),
             tf.keras.layers.Dropout(dropout), tf.keras.layers.Dense(dimension)])
@@ -77,7 +111,7 @@ class TransformerBlock(tf.keras.layers.Layer):
             return tf.where(valid[..., None], hidden, tf.zeros_like(hidden))
 
     def frame_pair_logits(self, features):
-        """Mean pre-softmax self-attention logits over heads, before padding masks."""
+        """Mean raw query-key logits used by pair losses, before distance bias and masks."""
         with (tf.device(self.device) if self.device is not None else nullcontext()):
             hidden = self.norm1(features)
             queries = tf.cast(self.attention.query_dense(hidden), tf.float32)
@@ -91,7 +125,8 @@ class TransformerBlock(tf.keras.layers.Layer):
 
     def get_config(self):
         return dict(super().get_config(), dimension=self.dimension, heads=self.heads,
-                    feedforward=self.feedforward, dropout=self.dropout_rate, device=self.device)
+                    feedforward=self.feedforward, dropout=self.dropout_rate, device=self.device,
+                    attention_distance_bias=self.attention_distance_bias)
 
 
 @tf.keras.utils.register_keras_serializable(package='ClipClassifier')
@@ -604,7 +639,8 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
                  sed_decoder='linear', sed_hidden_units=128, context_source='encoder',
                  input_context_pooling='linear_power', input_std=None, query_dictionary_size=0,
                  pooling='attention', selection_threshold=0.5, selection_hidden_units=128,
-                 selection_continuity_weight=0.0, transformer_devices=None):
+                 selection_continuity_weight=0.0, transformer_devices=None,
+                 attention_distance_bias=0.0):
     """Return classifier and an inspection model sharing all parameters.
 
     For input contexts, input_std must match the per-bin standard deviations
@@ -626,6 +662,8 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
         raise ValueError('dropout must be in [0,1)')
     if encoder == 'transformer' and (heads < 1 or feedforward < 1 or dimension % heads):
         raise ValueError('Transformer needs positive heads/feedforward and dimension divisible by heads')
+    if attention_distance_bias and encoder != 'transformer':
+        raise ValueError('Attention distance bias requires a Transformer encoder')
     if encoder == 'bigru' and dimension % 2:
         raise ValueError('BiGRU dimension must be even: half the units run in each direction')
     if transformer_devices is not None:
@@ -651,6 +689,7 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
         for index in range(layers):
             device = transformer_devices[index] if transformer_devices is not None else None
             hidden = TransformerBlock(dimension, heads, feedforward, dropout, device=device,
+                                      attention_distance_bias=attention_distance_bias,
                                       name=f'transformer_{index}')([hidden, valid])
     else:
         for index in range(layers):
