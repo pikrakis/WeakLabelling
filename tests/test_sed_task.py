@@ -173,7 +173,11 @@ class SedTests(unittest.TestCase):
                 + .1 * sed_only_metrics['train_sed_negative_agreement'],
                 places=5)
             self.assertEqual(sed_only_metrics['best_validation_bce'], sed_only_metrics['validation_sed_bce'])
-            execute([sys.executable,'train_clip_classifier.py','--resume',str(sed_only_run),'--epochs','2'])
+            execute([sys.executable, 'train_clip_classifier.py', '--resume', str(sed_only_run),
+                     '--epochs', '2', '--validation-batch-size', '1'])
+            resumed = json.loads((sed_only_run/'config.json').read_text())
+            self.assertEqual(resumed['batch_size'], 2)
+            self.assertEqual(resumed['validation_batch_size'], 1)
             for name in ['weak','real','synth','val']:
                 (root/f'{name}.tsv').write_text('changed')
             execute([sys.executable,'train_clip_classifier.py','--resume',str(run),'--epochs','2'])

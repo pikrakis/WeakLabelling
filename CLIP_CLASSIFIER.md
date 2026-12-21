@@ -488,6 +488,11 @@ does not equalize frame counts, event durations, or source proportions.
 The sampler can repeat rare clips across batches and requires a feasible
 exact balance at the requested batch size.
 
+Use `--validation-batch-size 10` to validate with smaller batches while
+keeping the training batch size. The default is the training batch size.
+You can override the validation batch size on resume. The trainer saves
+the override and uses it on subsequent resumes.
+
 To split one SED-only Transformer across two GPUs, expose exactly two
 devices with `CUDA_VISIBLE_DEVICES=0,1` and add `--transformer-gpu-split 2`
 for a four-block encoder and `--sed-head linear`. The input projection and

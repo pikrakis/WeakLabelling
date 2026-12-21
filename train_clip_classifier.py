@@ -113,6 +113,8 @@ def main():
     parser.add_argument('--masked-hidden-units', type=int, default=128)
     parser.add_argument('--epochs', type=int, default=50)
     parser.add_argument('--batch-size', type=int, default=20)
+    parser.add_argument('--validation-batch-size', type=int,
+                        help='Validation clips per batch (defaults to --batch-size, overridable on resume)')
     parser.add_argument('--batch-sampling', choices=['balanced', 'shuffle'], default='shuffle',
                         help='Training sampling: shuffle (default) or exactly balanced class counts')
     parser.add_argument('--task-sampling', choices=['exhaustive', 'balanced'], default='exhaustive',
@@ -175,10 +177,10 @@ def main():
         if (saved_config.get('loss_reduction') != 'sum_over_classes_mean_over_batch'
                 or saved_config.get('features') != FEATURE_CONFIG or saved_config.get('labels') != LABELS):
             parser.error('Saved objective, preprocessing, or label order does not match this implementation')
-        allowed = {'resume', 'epochs', 'patience', 'feature_cache_dir'}
+        allowed = {'resume', 'epochs', 'patience', 'feature_cache_dir', 'validation_batch_size'}
         for token in sys.argv[1:]:
             if token.startswith('--') and token.split('=')[0][2:].replace('-', '_') not in allowed:
-                parser.error('With --resume, only --epochs and --patience, plus --feature-cache-dir, may be supplied; other settings '
+                parser.error('With --resume, only --epochs, --patience, --feature-cache-dir, and --validation-batch-size may be supplied; other settings '
                              'come from the saved configuration')
         supplied = {token.split('=')[0] for token in sys.argv[1:]}
         for key in vars(args):
@@ -196,8 +198,14 @@ def main():
             args.epochs = saved_config['epochs']
         if '--patience' not in supplied:
             args.patience = saved_config.get('patience')
+        if '--validation-batch-size' not in supplied:
+            args.validation_batch_size = saved_config.get('validation_batch_size')
     elif not args.output_dir or (not args.sed_only and not all((args.audio_dir, args.metadata))):
         parser.error('--audio-dir, --metadata, and --output-dir are required for a new run')
+    if args.validation_batch_size is None:
+        args.validation_batch_size = args.batch_size
+    if args.validation_batch_size < 1:
+        parser.error('--validation-batch-size must be positive')
     args.feature_cache_dir = Path(args.feature_cache_dir or
         (saved_config or {}).get('feature_cache_dir') or DEFAULT_FEATURE_CACHE).resolve()
     if args.patience is not None and args.patience < 1:
@@ -451,10 +459,12 @@ def main():
     print(f'Missing source audio excluded: {len(missing) + len(missing_validation)}', flush=True)
     cache = args.feature_cache_dir
     previous_cache = (saved_config or {}).get('feature_cache_dir')
-    if args.resume and saved_config.get('feature_cache_dir') != str(cache):
-        saved_config['feature_cache_dir'] = str(cache)
+    if args.resume and (saved_config.get('feature_cache_dir') != str(cache)
+                        or saved_config.get('validation_batch_size') != args.validation_batch_size):
+        saved_config.update(feature_cache_dir=str(cache), validation_batch_size=args.validation_batch_size)
         (args.output_dir / 'config.json').write_text(json.dumps(saved_config, indent=2))
     print(f'Shared feature cache: {cache}', flush=True)
+    print(f'Batch size: training={args.batch_size}, validation={args.validation_batch_size}', flush=True)
     legacy_directories = legacy_cache_directories(args.output_dir)
     if previous_cache:
         legacy_directories.append(Path(previous_cache))
@@ -747,7 +757,7 @@ def main():
         validation_weighted_class_loss = np.zeros(len(LABELS), dtype=np.float64)
         validation_weighted_loss = 0.0
         validation_orthogonality = validation_smoothness = 0.0
-        for inputs, targets in (() if args.sed_only else batches(validation, cache, mean, std, args.batch_size)):
+        for inputs, targets in (() if args.sed_only else batches(validation, cache, mean, std, args.validation_batch_size)):
             logits, weights = training_view(inputs, training=False)
             orthogonality, smoothness = head.weighted_penalties(weights, inputs['valid_frames'])
             validation_orthogonality += float(orthogonality) * len(targets)
@@ -765,7 +775,7 @@ def main():
         sed_tp = np.zeros(len(LABELS), dtype=np.int64)
         sed_fp, sed_fn = sed_tp.copy(), sed_tp.copy()
         if sed_enabled:
-            for inputs, frame_truth in sed_batches(sed_validation, cache, mean, std, args.batch_size):
+            for inputs, frame_truth in sed_batches(sed_validation, cache, mean, std, args.validation_batch_size):
                 sed_loss, sed_class, frame_logits = sed_terms(inputs, frame_truth)
                 sed_validation_loss += float(sed_loss) * len(frame_truth)
                 sed_validation_class += sed_class.numpy() * len(frame_truth)
@@ -845,7 +855,7 @@ def main():
                       f'P/R/F1={values["precision"]:.3f}/{values["recall"]:.3f}/{values["f1"]:.3f}', flush=True)
         if args.include_unlabeled:
             masked_validation_loss = 0.
-            for inputs, original, masked in masked_batches(validation, cache, mean, std, args.batch_size,
+            for inputs, original, masked in masked_batches(validation, cache, mean, std, args.validation_batch_size,
                     args.seed + 1000000000, args.mask_fraction, args.mask_span_frames):
                 predicted = masked_view(inputs, training=False)
                 mse = masked_feature_mse(original, predicted, masked, inputs['valid_frames'])

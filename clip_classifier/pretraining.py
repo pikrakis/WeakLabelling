@@ -71,7 +71,7 @@ def run_masked_pretraining(args, parser):
             parser.error('Preprocessing configuration differs from saved pretraining run')
     else:
         # These options would otherwise misleadingly suggest supervised updates.
-        irrelevant = {'--transformer-gpu-split', '--sed-only', '--audio-dir', '--metadata', '--include-strong-real', '--include-synthetic',
+        irrelevant = {'--validation-batch-size', '--transformer-gpu-split', '--sed-only', '--audio-dir', '--metadata', '--include-strong-real', '--include-synthetic',
                       '--pretrained-encoder', '--speech-head', '--queries-per-class',
                       '--orthogonality-weight', '--cross-class-orthogonality-weight',
                       '--attention-smoothness-weight', '--class-weighting', '--batch-sampling',
