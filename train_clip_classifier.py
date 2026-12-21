@@ -3,6 +3,7 @@ import argparse
 import json
 import sys
 import math
+import time
 from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
@@ -150,6 +151,8 @@ def main():
     parser.add_argument('--attention-smoothness-weight', type=float, default=0.0,
                         help='Weight of squared adjacent attention differences (default: 0, disabled)')
     parser.add_argument('--layers', type=int, default=2)
+    parser.add_argument('--attention-distance-bias', type=float, default=0.0,
+                        help='Symmetric encoder attention penalty per frame of distance (default: 0)')
     parser.add_argument('--transformer-gpu-split', type=int,
                         help='Put this many initial Transformer blocks on GPU 0 and the rest on GPU 1')
     parser.add_argument('--feedforward', type=int, default=512)
@@ -279,6 +282,10 @@ def main():
         parser.error('--sed-head autoregressive requires an included dataset assigned to sed or both')
     if sed_enabled and not args.validation_metadata:
         parser.error('SED requires explicit validation metadata with onset/offset annotations')
+    if not math.isfinite(args.attention_distance_bias) or args.attention_distance_bias < 0:
+        parser.error('--attention-distance-bias must be finite and nonnegative')
+    if args.attention_distance_bias and args.encoder != 'transformer':
+        parser.error('--attention-distance-bias requires --encoder transformer')
     transformer_devices = None
     if args.transformer_gpu_split is not None:
         split = args.transformer_gpu_split
@@ -522,7 +529,8 @@ def main():
                                 sed_head=sed_enabled, masked_feature_head=args.include_unlabeled,
                                 masked_hidden_units=args.masked_hidden_units,
                                 sed_decoder=args.sed_head, sed_hidden_units=args.sed_hidden_units,
-                                transformer_devices=transformer_devices)
+                                transformer_devices=transformer_devices,
+                                attention_distance_bias=args.attention_distance_bias)
         if pretrained is not None:
             from clip_classifier.pretraining import encoder_view
             encoder_view(model).set_weights(pretrained.get_weights())
@@ -663,6 +671,7 @@ def main():
         print('Saved patience counter has reached the limit; increase --patience to continue.', flush=True)
         return
     for epoch in range(start_epoch, args.epochs):
+        training_started = time.perf_counter()
         if args.sed_only:
             print(f'Epoch {epoch + 1}/{args.epochs}', flush=True)
         training_loss = 0.0
@@ -731,6 +740,8 @@ def main():
                 mse = masked_step(inputs, original, masked)
                 masked_training_samples += len(original)
                 masked_training_loss += float(mse) * len(original)
+        validation_started = time.perf_counter()
+        training_seconds = validation_started - training_started
         validation_loss, truth, predictions = 0.0, [], []
         validation_class_loss = np.zeros(len(LABELS), dtype=np.float64)
         validation_weighted_class_loss = np.zeros(len(LABELS), dtype=np.float64)
@@ -852,6 +863,10 @@ def main():
                                                 validation_weighted_bce=float(validation_weighted_class_loss[i] / len(validation)),
                                                 training_positive_draws=int(training_positive_draws[i]),
                                                 validation_bce=float(validation_class_loss[i] / len(validation)))
+        validation_seconds = time.perf_counter() - validation_started
+        metrics.update(training_seconds=training_seconds, validation_seconds=validation_seconds)
+        print(f'Epoch {epoch + 1}/{args.epochs} timing: '
+              f'training={training_seconds:.1f}s, validation={validation_seconds:.1f}s', flush=True)
         if not np.isfinite(metrics['validation_objective']) or not np.isfinite(metrics['train_objective']):
             raise RuntimeError('Nonfinite loss; run stopped')
         # Keep the checkpoint state format compatible with older runs.
