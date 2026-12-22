@@ -54,6 +54,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--sed-only', action='store_true',
                         help='Train the frame classifier on strong labels without a clip classification task')
+    parser.add_argument('--select-by-sed-validation', action='store_true',
+                        help='Select checkpoints and stop early using strong-label validation frame BCE')
     parser.add_argument('--masked-only', action='store_true',
                         help='Pretrain only on masked unlabeled features; no clip/SED tasks')
     parser.add_argument('--pretrained-encoder', type=Path,
@@ -176,6 +178,8 @@ def main():
         if args.online_synthetic_clips or any((args.online_synthetic_jams, args.online_synthetic_foreground,
                                                args.online_synthetic_background)):
             parser.error('Online synthetic data is for supervised SED training')
+        if args.select_by_sed_validation:
+            parser.error('--select-by-sed-validation requires frame-level SED training')
         from clip_classifier.pretraining import run_masked_pretraining
         run_masked_pretraining(args, parser)
         return
@@ -308,6 +312,11 @@ def main():
         parser.error('--sed-hidden-units must be positive')
     if args.sed_head == 'autoregressive' and not sed_enabled:
         parser.error('--sed-head autoregressive requires an included dataset assigned to sed or both')
+    if args.select_by_sed_validation and not sed_enabled:
+        parser.error('--select-by-sed-validation requires frame-level SED training')
+    select_sed = args.sed_only or args.select_by_sed_validation
+    selection_loss = 'validation_sed_bce' if select_sed else 'validation_bce'
+    selection_f1 = 'sed_frame_macro_f1' if select_sed else 'macro_f1'
     if sed_enabled and not args.validation_metadata:
         parser.error('SED requires explicit validation metadata with onset/offset annotations')
     if not math.isfinite(args.attention_distance_bias) or args.attention_distance_bias < 0:
@@ -430,7 +439,7 @@ def main():
                          frequency_weight_statistics(train, balanced=args.class_weighting == 'balanced') if train else None)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
-    config.update(labels=LABELS, features=FEATURE_CONFIG, checkpoint_selection=('lowest_validation_sed_bce' if args.sed_only else 'lowest_validation_bce'),
+    config.update(labels=LABELS, features=FEATURE_CONFIG, checkpoint_selection=('lowest_validation_sed_bce' if select_sed else 'lowest_validation_bce'),
                   loss_reduction='sum_over_classes_mean_over_batch',
                   tensorflow_version=tf.__version__, normalization='per-mel-bin training frames only')
     config['training_source_counts'] = dict(Counter(record.get('source', 'weak') for record in train))
@@ -943,11 +952,11 @@ def main():
         if args.sed_only:
             metrics['validation_bce'] = metrics['validation_sed_bce']
             metrics['macro_f1'] = metrics['sed_frame_macro_f1']
-        new_best = metrics['validation_bce'] < best
-        best_record = metrics if new_best else min(history, key=lambda row: row['validation_bce'])
+        new_best = metrics[selection_loss] < best
+        best_record = metrics if new_best else min(history, key=lambda row: row[selection_loss])
         metrics.update(best_epoch=best_record['epoch'],
-                       best_validation_bce=best_record['validation_bce'],
-                       best_macro_f1=best_record['macro_f1'], is_new_best=new_best)
+                       best_validation_bce=best_record[selection_loss],
+                       best_macro_f1=best_record[selection_f1], is_new_best=new_best)
         with (args.output_dir / 'history.jsonl').open('a') as output:
             output.write(json.dumps(metrics) + '\n')
         if not args.sed_only:
@@ -979,7 +988,7 @@ def main():
                       f'{values["tp"]:5d} {values["fp"]:5d} {values["fn"]:5d}', flush=True)
         if new_best:
             bad_epochs = 0
-            best = metrics['validation_bce']
+            best = metrics[selection_loss]
             model.save(args.output_dir / 'best.keras')
             (args.output_dir / 'best_metrics.json').write_text(json.dumps(metrics, indent=2))
             if not args.sed_only:
@@ -993,7 +1002,7 @@ def main():
                                                     target_epochs=args.epochs, patience=args.patience,
                                                     task_sampling_state={name: stream.state_dict()
                                                         for name, stream in task_streams.items()}))
-        selection_label = 'frame BCE' if args.sed_only else 'BCE'
+        selection_label = 'frame BCE' if select_sed else 'clip BCE'
         print(f'  Best so far: epoch {metrics["best_epoch"]} | '
               f'validation {selection_label}={metrics["best_validation_bce"]:.4f} | '
               f'macro F1={metrics["best_macro_f1"]:.4f}'

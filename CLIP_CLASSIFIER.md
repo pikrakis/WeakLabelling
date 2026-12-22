@@ -940,3 +940,10 @@ With `--sed-class-weighting balanced`, training combines on-disk frame counts
 with a fixed estimate from 512 online recipe draws scaled to the requested
 clips per epoch. Normalization uses the existing on-disk training pool when
 available. An online-only run estimates it from 64 fixed renders.
+
+For joint weak and strong training, pass the weak training data through
+`--audio-dir` and `--metadata`, assign strong sources to `sed`, and omit
+`--sed-only`. Add `--select-by-sed-validation` so checkpoint selection and
+early stopping use frame BCE from the strongly annotated validation set.
+The trainer still reports clip metrics using clip labels derived from those
+validation annotations.
