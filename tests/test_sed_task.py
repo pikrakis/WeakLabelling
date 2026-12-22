@@ -105,7 +105,7 @@ class SedTests(unittest.TestCase):
         repository = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for name in ['weak', 'real', 'synth', 'val']:
+            for name in ['weak', 'real', 'synth', 'val', 'unlabeled']:
                 sf.write(root/f'{name}.wav', np.sin(np.arange(4000)*.1)*.1, 16000)
             (root/'weak.tsv').write_text('filename\tevent_labels\nweak.wav\tSpeech\n')
             for name, label in [('real','Dog'), ('synth','Cat'), ('val','Speech')]:
@@ -143,6 +143,7 @@ class SedTests(unittest.TestCase):
             for name, labels in [('real', LABELS[:5]), ('synth', LABELS[5:])]:
                 (root/f'{name}.tsv').write_text('filename\tonset\toffset\tevent_label\n' +
                     ''.join(f'{name}.wav\t.024\t.12\t{label}\n' for label in labels))
+            (root/'unlabeled.tsv').write_text('filename\nunlabeled.wav\nval.wav\nreal.wav\n')
             sed_only_run = root/'sed-only'
             sed_only = command[:2] + [
                 '--sed-only', '--output-dir', str(sed_only_run),
@@ -155,11 +156,16 @@ class SedTests(unittest.TestCase):
                 '--sed-mixed-pair-weight', '.2', '--sed-mixed-pair-margin', '1.5',
                 '--sed-negative-agreement-weight', '.1', '--sed-class-weighting', 'balanced',
                 '--attention-distance-bias', '.05',
+                '--include-unlabeled', '--unlabeled-audio-dir', str(root),
+                '--unlabeled-metadata', str(root/'unlabeled.tsv'), '--masked-feature-weight', '.1',
                 '--epochs', '1', '--batch-size', '2',
                 '--dimension', '8', '--heads', '2', '--layers', '1', '--feedforward', '16']
             execute(sed_only)
             sed_only_metrics = json.loads((sed_only_run/'best_metrics.json').read_text())
-            self.assertEqual(sed_only_metrics['task_updates'], dict(clip=0, sed=1, masked=0))
+            self.assertEqual(sed_only_metrics['task_updates'], dict(clip=0, sed=1, masked=1))
+            sed_manifest = json.loads((sed_only_run/'split_manifest.json').read_text())
+            self.assertEqual([r['filename'] for r in sed_manifest['unlabeled_train']], ['unlabeled.wav'])
+            self.assertGreater(sed_only_metrics['train_masked_feature_mse'], 0)
             self.assertGreater(sed_only_metrics['train_sed_mixed_pair'], 0)
             self.assertNotIn('train_sed_agreement', sed_only_metrics)
             self.assertGreater(sed_only_metrics['train_sed_negative_agreement'], 0)
@@ -170,7 +176,8 @@ class SedTests(unittest.TestCase):
             np.testing.assert_allclose(np.array(stats['negative_weights']) * 18, 11)
             self.assertAlmostEqual(sed_only_metrics['train_objective'],
                 sed_only_metrics['train_sed_weighted_bce'] + .2 * sed_only_metrics['train_sed_mixed_pair']
-                + .1 * sed_only_metrics['train_sed_negative_agreement'],
+                + .1 * sed_only_metrics['train_sed_negative_agreement']
+                + .1 * sed_only_metrics['train_masked_feature_mse'],
                 places=5)
             self.assertEqual(sed_only_metrics['best_validation_bce'], sed_only_metrics['validation_sed_bce'])
             execute([sys.executable, 'train_clip_classifier.py', '--resume', str(sed_only_run),

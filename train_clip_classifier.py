@@ -53,7 +53,7 @@ def clip_metrics(targets, probabilities, threshold=0.5):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--sed-only', action='store_true',
-                        help='Train only the frame classifier on strongly annotated sources')
+                        help='Train the frame classifier on strong labels without a clip classification task')
     parser.add_argument('--masked-only', action='store_true',
                         help='Pretrain only on masked unlabeled features; no clip/SED tasks')
     parser.add_argument('--pretrained-encoder', type=Path,
@@ -278,12 +278,12 @@ def main():
     if args.sed_only:
         if not sed_enabled:
             parser.error('--sed-only requires a strong source assigned to sed')
-        if (args.audio_dir or args.metadata or args.include_unlabeled
+        if (args.audio_dir or args.metadata
                 or (args.include_strong_real and args.strong_real_task != 'sed')
                 or (args.include_synthetic and args.synthetic_task != 'sed')
                 or args.task_sampling == 'balanced'
                 or args.class_weighting == 'balanced'):
-            parser.error('--sed-only requires only SED sources and no clip or masked training options')
+            parser.error('--sed-only requires strong sources assigned to sed and exhaustive task sampling')
     if args.sed_hidden_units < 1:
         parser.error('--sed-hidden-units must be positive')
     if args.sed_head == 'autoregressive' and not sed_enabled:

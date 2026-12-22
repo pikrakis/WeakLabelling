@@ -477,8 +477,9 @@ frame count per clip. Counts and weights are saved in the run configuration
 and reused on resume. The weighted BCE is logged in `train_sed_weighted_bce`.
 Validation BCE and all three pair losses keep their own reductions.
 
-Use `--sed-only` to train the encoder and frame classifier exclusively on strong
-sources assigned to `sed`. Omit `--audio-dir` and `--metadata` in this mode.
+Use `--sed-only` for frame classification with strong sources assigned to
+`sed`. Omit `--audio-dir` and `--metadata` in this mode. You can also add
+the unlabeled masked feature task described below.
 Validation frame BCE controls checkpoint selection and early stopping.
 
 Add `--batch-sampling balanced` in SED-only mode to get equal positive **clip
@@ -584,7 +585,7 @@ without median filtering or minimum-duration postprocessing.
 Optional masked feature prediction on unlabeled audio
 ----------------------------------------------------
 
-Add an independent self-supervised task to either clip-only or clip+SED training:
+Add an independent self-supervised task to clip-only, clip+SED, or SED-only training:
 
 ```bash
 --include-unlabeled \
@@ -601,6 +602,9 @@ column. Missing files are reported. Clips sharing a YouTube recording ID,
 basename, or resolved path with supervised training or validation are excluded.
 The frozen unlabeled manifest and exclusions are saved for resume.
 These clips never receive classification or SED targets.
+In SED-only mode, masked feature prediction trains the shared encoder on
+unlabeled clips, while frame BCE and pair losses train on strong clips.
+Checkpoint selection uses frame BCE on the strong validation set.
 
 On each unlabeled pass, full feature frames are hidden in contiguous blocks.
 `--mask-span-frames` is the block length (10 frames = 0.24 seconds);
