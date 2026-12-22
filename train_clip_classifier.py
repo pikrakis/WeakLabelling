@@ -81,6 +81,14 @@ def main():
                         default=dataset_root / 'dcase_synth/audio/train/synthetic21_train/soundscapes')
     parser.add_argument('--synthetic-metadata', type=Path,
                         default=dataset_root / 'dcase_synth/metadata/train/synthetic21_train/soundscapes.tsv')
+    parser.add_argument('--online-synthetic-clips', type=int, default=0,
+                        help='Generate this many strongly labeled Scaper clips per training epoch')
+    parser.add_argument('--online-synthetic-jams', type=Path,
+                        help='Directory containing DESED training JAMS with original Scaper specs')
+    parser.add_argument('--online-synthetic-foreground', type=Path,
+                        help='DESED training foreground soundbank (class subdirectories)')
+    parser.add_argument('--online-synthetic-background', type=Path,
+                        help='DESED training background soundbank (label subdirectories)')
     parser.add_argument('--strong-real-task', choices=['clip', 'sed', 'both'], default='clip')
     parser.add_argument('--synthetic-task', choices=['clip', 'sed', 'both'], default='clip')
     parser.add_argument('--sed-head', choices=['linear', 'autoregressive'], default='linear',
@@ -165,6 +173,9 @@ def main():
     args = parser.parse_args()
     if args.masked_only or (args.resume and (args.resume / 'config.json').is_file() and
             json.loads((args.resume / 'config.json').read_text()).get('training_mode') == 'masked-only'):
+        if args.online_synthetic_clips or any((args.online_synthetic_jams, args.online_synthetic_foreground,
+                                               args.online_synthetic_background)):
+            parser.error('Online synthetic data is for supervised SED training')
         from clip_classifier.pretraining import run_masked_pretraining
         run_masked_pretraining(args, parser)
         return
@@ -190,7 +201,8 @@ def main():
                 value = saved_config[key]
                 if key in ('audio_dir', 'metadata', 'output_dir', 'validation_audio_dir', 'validation_metadata',
                            'strong_real_audio_dir', 'strong_real_metadata', 'synthetic_audio_dir', 'synthetic_metadata',
-                           'unlabeled_audio_dir', 'unlabeled_metadata', 'pretrained_encoder'):
+                           'unlabeled_audio_dir', 'unlabeled_metadata', 'pretrained_encoder', 'online_synthetic_jams',
+                           'online_synthetic_foreground', 'online_synthetic_background'):
                     value = Path(value) if value else None
                 setattr(args, key, value)
         args.output_dir = args.resume
@@ -259,7 +271,15 @@ def main():
         parser.error('--mask-fraction must be strictly between 0 and 1')
     if args.mask_span_frames < 1 or args.masked_hidden_units < 1:
         parser.error('--mask-span-frames and --masked-hidden-units must be positive')
-    sed_enabled = ((args.include_strong_real and args.strong_real_task != 'clip') or
+    online = None
+    online_count = args.online_synthetic_clips
+    online_paths = (args.online_synthetic_jams, args.online_synthetic_foreground,
+                    args.online_synthetic_background)
+    if online_count < 0 or bool(online_count) != any(online_paths) or (online_count and not all(online_paths)):
+        parser.error('Set a positive --online-synthetic-clips and all three online synthetic paths together')
+    if online_count and (args.batch_sampling != 'shuffle' or args.task_sampling != 'exhaustive'):
+        parser.error('Online synthetic SED requires shuffled batches and exhaustive task sampling')
+    sed_enabled = (online_count > 0 or (args.include_strong_real and args.strong_real_task != 'clip') or
                    (args.include_synthetic and args.synthetic_task != 'clip'))
     if not math.isfinite(args.sed_agreement_weight) or args.sed_agreement_weight < 0:
         parser.error('--sed-agreement-weight must be finite and nonnegative')
@@ -387,8 +407,18 @@ def main():
                     raise ValueError('No usable unlabeled clips after missing-file and overlap checks')
             except (ValueError, OSError) as error:
                 parser.error(str(error))
+    if online_count:
+        from clip_classifier.online_synthetic import OnlineSynthetic
+        try:
+            online = OnlineSynthetic(*online_paths, args.seed)
+        except (ValueError, KeyError, OSError, StopIteration) as error:
+            parser.error(f'Online synthetic setup failed: {error}')
+        if args.resume and saved_config.get('online_synthetic_recipe_sha256') != online.fingerprint:
+            parser.error('Online synthetic training JAMS changed since this run was created')
+        print(f'Online synthetic SED: {len(online.recipes)} training recipes; '
+              f'{online_count} generated clips per epoch', flush=True)
     normalization_train = list({r['path']: r for r in train + sed_train + unlabeled_train}.values())
-    if not (sed_train if args.sed_only else train) or not validation:
+    if not ((sed_train or online_count) if args.sed_only else train) or not validation:
         parser.error('Training and validation must both contain available audio')
     try:
         sampling_pool = sed_train if args.sed_only else train
@@ -405,6 +435,9 @@ def main():
                   tensorflow_version=tf.__version__, normalization='per-mel-bin training frames only')
     config['training_source_counts'] = dict(Counter(record.get('source', 'weak') for record in train))
     config['sed_training_source_counts'] = dict(Counter(r['source'] for r in sed_train))
+    if online:
+        config['online_synthetic_recipe_sha256'] = online.fingerprint
+        config['sed_training_source_counts']['online_synthetic'] = online_count
     config['sed_loss_reduction'] = 'sum_classes_mean_valid_frames_per_clip_mean_clips'
     config['sed_class_weighting'] = args.sed_class_weighting
     if args.sed_class_weighting == 'balanced':
@@ -478,11 +511,28 @@ def main():
             if frame_statistics is None:
                 parser.error('Saved SED frame weighting statistics are missing')
         else:
-            positive, negative = strong_frame_counts(sed_train, cache)
+            if sed_train:
+                positive, negative = strong_frame_counts(sed_train, cache)
+            else:
+                positive = negative = np.zeros(len(LABELS))
+            if online:
+                print('Estimating online synthetic frame frequencies from 512 fixed recipe draws.', flush=True)
+                estimates = np.zeros(len(LABELS))
+                frame_count = 0
+                for index in range(512):
+                    _, targets = online.sample(-1, index, audio=False)
+                    estimates += targets.sum(axis=0)
+                    frame_count += len(targets)
+                positive = positive + estimates * (online_count / 512)
+                negative = negative + (frame_count - estimates) * (online_count / 512)
             pos_weights, neg_weights = binary_frequency_weights(positive, negative)
+            if online:
+                # A finite calibration draw can miss a label that appears later.
+                pos_weights[positive == 0] = 1.
+                neg_weights[negative == 0] = 1.
             frame_statistics = dict(positive_counts=positive.tolist(), negative_counts=negative.tolist(),
                                     positive_weights=pos_weights.tolist(), negative_weights=neg_weights.tolist(),
-                                    frames_per_clip=int(positive[0] + negative[0]) / len(sed_train))
+                                    frames_per_clip=float(positive[0] + negative[0]) / (len(sed_train) + online_count))
             config['sed_frame_weight_statistics'] = frame_statistics
             (args.output_dir / 'config.json').write_text(json.dumps(config, indent=2))
         sed_weighted_bce = FrequencyWeightedBCE(frame_statistics['positive_weights'],
@@ -520,8 +570,15 @@ def main():
             config['normalization'] = 'pretrained encoder training audio statistics'
             (args.output_dir / 'config.json').write_text(json.dumps(config, indent=2))
             print(f'Initializing encoder from {source_checkpoint}; using its saved normalization.', flush=True)
-        else:
+        elif normalization_train:
             mean, std = training_statistics(normalization_train, cache)
+        else:
+            print('Estimating normalization from 64 fixed online training soundscapes.', flush=True)
+            generated = np.concatenate([online.sample(-1, index)[0] for index in range(64)])
+            mean = generated.mean(axis=0)
+            std = np.maximum(generated.std(axis=0), 1e-5)
+            config['normalization'] = '64 fixed online synthetic training soundscapes'
+            (args.output_dir / 'config.json').write_text(json.dumps(config, indent=2))
         np.savez(args.output_dir / 'normalization.npz', mean=mean, std=std)
         model, _ = build_models(pooling=args.pooling, selection_threshold=args.selection_threshold,
                                 selection_hidden_units=args.selection_hidden_units,
@@ -711,7 +768,10 @@ def main():
                     next(masked_batches(selected, cache, mean, std, args.batch_size,
                         args.seed + epoch, args.mask_fraction, args.mask_span_frames, shuffle=False)))
         else:
-            if sed_enabled:
+            if online:
+                sed_iterator = online.batches(sed_train, cache, mean, std, args.batch_size,
+                                              online_count, epoch)
+            elif sed_enabled:
                 sed_iterator = sed_batches(sed_train, cache, mean, std, args.batch_size,
                                            args.seed + epoch, sampler=sampler if args.sed_only else None)
             if args.include_unlabeled:

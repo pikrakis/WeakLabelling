@@ -112,15 +112,20 @@ def extract_features(path, cache_dir):
             pass
         print(f'Rebuilding invalid cached features: {cached}', file=sys.stderr, flush=True)
     audio, _ = librosa.load(path, sr=FEATURE_CONFIG['sample_rate'], mono=True)
+    features = waveform_features(audio, path)
+    atomic_save(cached, features=features)
+    return features
+
+
+def waveform_features(audio, source='generated soundscape'):
     if not len(audio) or not np.isfinite(audio).all():
-        raise ValueError(f'Empty or nonfinite audio: {path}')
+        raise ValueError(f'Empty or nonfinite audio: {source}')
     audio = audio - audio.mean()
     mel = librosa.feature.melspectrogram(y=audio, sr=16000, n_fft=2048, hop_length=384,
                                        n_mels=128, power=2, center=True, pad_mode='constant')
     features = librosa.power_to_db(mel, ref=1.0, top_db=None).T.astype(np.float32)
     if not np.isfinite(features).all():
-        raise ValueError(f'Nonfinite features: {path}')
-    atomic_save(cached, features=features)
+        raise ValueError(f'Nonfinite features: {source}')
     return features
 
 
@@ -239,13 +244,17 @@ def batches(records, cache_dir, mean, std, batch_size, seed=None, sampler=None):
     for selected_indices in selections:
         selected = [records[i] for i in selected_indices]
         sequences = [(extract_features(r['path'], cache_dir) - mean) / std for r in selected]
-        length = max(len(sequence) for sequence in sequences)
-        features = np.zeros((len(selected), length, 128), dtype=np.float32)
-        valid = np.zeros((len(selected), length), dtype=bool)
-        for i, sequence in enumerate(sequences):
-            features[i, :len(sequence)] = sequence
-            valid[i, :len(sequence)] = True
-        yield {'features': features, 'valid_frames': valid}, np.asarray([r['target'] for r in selected], dtype=np.float32)
+        yield pad_features(sequences), np.asarray([r['target'] for r in selected], dtype=np.float32)
+
+
+def pad_features(sequences):
+    length = max(len(sequence) for sequence in sequences)
+    features = np.zeros((len(sequences), length, 128), dtype=np.float32)
+    valid = np.zeros((len(sequences), length), dtype=bool)
+    for i, sequence in enumerate(sequences):
+        features[i, :len(sequence)] = sequence
+        valid[i, :len(sequence)] = True
+    return {'features': features, 'valid_frames': valid}
 
 
 def read_strong_manifest(metadata, audio_dir):

@@ -911,3 +911,32 @@ speech MLP. Existing attention models and checkpoints retain their behavior.
 Prediction exports include the learned per-class `selection_threshold` values
 and `selected_mask`. Legacy fixed-threshold checkpoints retain their original
 behavior when loaded or resumed; start a new run to learn thresholds.
+
+### Online synthetic SED
+
+Use the original Scaper specifications in the DESED **training** JAMS and
+their matching training source banks. For example, add these arguments to a
+strong-label run with `--batch-sampling shuffle` and `--task-sampling exhaustive`.
+
+```bash
+  --online-synthetic-clips 1000 \
+  --online-synthetic-jams ../data/desed_2022_full/dcase_synth/audio/train/synthetic21_train/soundscapes \
+  --online-synthetic-foreground /path/to/training/soundbank/fg_tgt_ntgt \
+  --online-synthetic-background /path/to/training/soundbank/background
+```
+
+Install Scaper 1.6.5 with NumPy 1.x in the training environment and make SoX
+available. Supply the matching DCASE 2021 training bank, including non-target
+foreground sounds. Remove `--include-synthetic` to replace the pre-rendered
+clips, or keep it to use both. Each generated clip draws one recipe with
+replacement and rerolls its original stochastic parameters. The recipe
+retains its source files and event composition. Scaper produces time
+annotations alongside the waveform. The feature extraction, padding and
+frame target convention are the same as for real strong audio. The renderer
+prefetches one batch on the CPU and keeps generated features out of the disk
+cache. Validation uses the usual fixed validation recordings.
+
+With `--sed-class-weighting balanced`, training combines on-disk frame counts
+with a fixed estimate from 512 online recipe draws scaled to the requested
+clips per epoch. Normalization uses the existing on-disk training pool when
+available. An online-only run estimates it from 64 fixed renders.
