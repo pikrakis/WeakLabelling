@@ -234,7 +234,7 @@ class BalancedBatchSampler:
             yield selected
 
 
-def batches(records, cache_dir, mean, std, batch_size, seed=None, sampler=None):
+def batches(records, cache_dir, mean, std, batch_size, seed=None, sampler=None, *, include_weak_mask=False):
     """Padding happens after normalization; valid_frames excludes it everywhere."""
     indices = np.arange(len(records))
     if seed is not None:
@@ -244,7 +244,11 @@ def batches(records, cache_dir, mean, std, batch_size, seed=None, sampler=None):
     for selected_indices in selections:
         selected = [records[i] for i in selected_indices]
         sequences = [(extract_features(r['path'], cache_dir) - mean) / std for r in selected]
-        yield pad_features(sequences), np.asarray([r['target'] for r in selected], dtype=np.float32)
+        batch = pad_features(sequences), np.asarray([r['target'] for r in selected], dtype=np.float32)
+        if include_weak_mask:
+            yield (*batch, np.asarray([r.get('source', 'weak') == 'weak' for r in selected]))
+        else:
+            yield batch
 
 
 def pad_features(sequences):

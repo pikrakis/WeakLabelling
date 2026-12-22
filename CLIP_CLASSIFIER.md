@@ -947,3 +947,14 @@ For joint weak and strong training, pass the weak training data through
 early stopping use frame BCE from the strongly annotated validation set.
 The trainer still reports clip metrics using clip labels derived from those
 validation annotations.
+
+Add `--weak-sed-agreement-weight 1.0` to enable weak-to-SED ranking
+agreement in joint training. The default weight is zero. On each weak clip,
+the loss averages SED probabilities over valid frames and compares scores
+for each present–absent class pair. It penalizes a SED score gap below 0.1
+and weights the penalty by the positive gap between the corresponding clip
+probabilities. The clip probabilities provide a fixed target for the
+agreement gradient, while clip BCE continues to train the clip head.
+The epoch log reports the raw and weighted agreement losses. Enabling
+this option selects checkpoints and stops early using strong validation
+frame BCE.

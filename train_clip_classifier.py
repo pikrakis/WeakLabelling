@@ -18,7 +18,8 @@ from clip_classifier.checkpoint import load_checkpoint, save_checkpoint
 from clip_classifier.cache import DEFAULT_FEATURE_CACHE, legacy_cache_directories, reuse_legacy_features
 from clip_classifier.losses import (FrequencyWeightedBCE, binary_frequency_weights, frequency_weight_statistics,
                                     frame_attention_agreement,
-                                    frame_attention_mixed_pair, frame_bce, masked_feature_mse)
+                                    frame_attention_mixed_pair, frame_bce, masked_feature_mse,
+                                    weak_sed_ranking_agreement)
 
 from clip_classifier.masked import read_unlabeled_manifest, masked_batches
 from clip_classifier.task_sampling import PersistentTaskSampler, persistent_batches, task_rounds
@@ -56,6 +57,8 @@ def main():
                         help='Train the frame classifier on strong labels without a clip classification task')
     parser.add_argument('--select-by-sed-validation', action='store_true',
                         help='Select checkpoints and stop early using strong-label validation frame BCE')
+    parser.add_argument('--weak-sed-agreement-weight', type=float, default=0.,
+                        help='Weight of clip-to-SED ranking agreement on weak training clips')
     parser.add_argument('--masked-only', action='store_true',
                         help='Pretrain only on masked unlabeled features; no clip/SED tasks')
     parser.add_argument('--pretrained-encoder', type=Path,
@@ -178,8 +181,8 @@ def main():
         if args.online_synthetic_clips or any((args.online_synthetic_jams, args.online_synthetic_foreground,
                                                args.online_synthetic_background)):
             parser.error('Online synthetic data is for supervised SED training')
-        if args.select_by_sed_validation:
-            parser.error('--select-by-sed-validation requires frame-level SED training')
+        if args.select_by_sed_validation or args.weak_sed_agreement_weight:
+            parser.error('--select-by-sed-validation and --weak-sed-agreement-weight require supervised SED training')
         from clip_classifier.pretraining import run_masked_pretraining
         run_masked_pretraining(args, parser)
         return
@@ -314,7 +317,12 @@ def main():
         parser.error('--sed-head autoregressive requires an included dataset assigned to sed or both')
     if args.select_by_sed_validation and not sed_enabled:
         parser.error('--select-by-sed-validation requires frame-level SED training')
-    select_sed = args.sed_only or args.select_by_sed_validation
+    weak_agreement_weight = args.weak_sed_agreement_weight
+    if not math.isfinite(weak_agreement_weight) or weak_agreement_weight < 0:
+        parser.error('--weak-sed-agreement-weight must be finite and nonnegative')
+    if weak_agreement_weight and (args.sed_only or not sed_enabled):
+        parser.error('--weak-sed-agreement-weight requires joint weak and frame-level SED training')
+    select_sed = args.sed_only or args.select_by_sed_validation or bool(weak_agreement_weight)
     selection_loss = 'validation_sed_bce' if select_sed else 'validation_bce'
     selection_f1 = 'sed_frame_macro_f1' if select_sed else 'macro_f1'
     if sed_enabled and not args.validation_metadata:
@@ -426,6 +434,10 @@ def main():
             parser.error('Online synthetic training JAMS changed since this run was created')
         print(f'Online synthetic SED: {len(online.recipes)} training recipes; '
               f'{online_count} generated clips per epoch', flush=True)
+    if weak_agreement_weight and not any(r.get('source', 'weak') == 'weak' for r in train):
+        parser.error('--weak-sed-agreement-weight requires available weak training clips')
+    if weak_agreement_weight and not (sed_train or online_count):
+        parser.error('--weak-sed-agreement-weight requires available strong training clips')
     normalization_train = list({r['path']: r for r in train + sed_train + unlabeled_train}.values())
     if not ((sed_train or online_count) if args.sed_only else train) or not validation:
         parser.error('Training and validation must both contain available audio')
@@ -649,22 +661,31 @@ def main():
         if head.input_context_pooling == 'log_average':
             print('Legacy checkpoint: retaining log-space averaging. Start a new run for linear-power pooling.', flush=True)
     training_view = build_inspection_model(model)
+    if weak_agreement_weight:
+        agreement_view = tf.keras.Model(
+            model.input, [*training_view.outputs, model.get_layer('sed_logits').output])
+    else:
+        agreement_view = training_view
 
     @tf.function(reduce_retracing=True)
-    def train_step(inputs, targets):
+    def train_step(inputs, targets, weak=None):
         with tf.GradientTape() as tape:
-            logits, weights = training_view(inputs, training=True)
+            outputs = agreement_view(inputs, training=True)
+            logits, weights = outputs[:2]
+            agreement = (weak_sed_ranking_agreement(targets, logits, outputs[2],
+                                                     inputs['valid_frames'], weak)
+                         if weak_agreement_weight else tf.constant(0., tf.float32))
             raw_terms = tf.nn.sigmoid_cross_entropy_with_logits(labels=tf.cast(targets, logits.dtype), logits=logits)
             weighted_terms = objective_loss.elementwise(targets, logits) if isinstance(objective_loss, FrequencyWeightedBCE) else raw_terms
             bce = tf.reduce_mean(tf.reduce_sum(raw_terms, axis=-1))
             weighted_bce = tf.reduce_mean(tf.reduce_sum(weighted_terms, axis=-1))
             orthogonality, smoothness = head.weighted_penalties(weights, inputs['valid_frames'])
             cross_class = head.weighted_cross_class_penalty()
-            loss = weighted_bce + orthogonality + smoothness + cross_class
+            loss = weighted_bce + orthogonality + smoothness + cross_class + weak_agreement_weight * agreement
         gradients = tape.gradient(loss, model.trainable_variables)
         optimizer.apply_gradients((g, v) for g, v in zip(gradients, model.trainable_variables) if g is not None)
         class_bce = tf.reduce_mean(raw_terms, axis=0)
-        return bce, class_bce, orthogonality, smoothness, weighted_bce, tf.reduce_mean(weighted_terms, axis=0), cross_class
+        return bce, class_bce, orthogonality, smoothness, weighted_bce, tf.reduce_mean(weighted_terms, axis=0), cross_class, agreement
 
     if sed_enabled:
         sed_layer = model.get_layer('sed_logits')
@@ -750,7 +771,7 @@ def main():
         training_started = time.perf_counter()
         if args.sed_only:
             print(f'Epoch {epoch + 1}/{args.epochs}', flush=True)
-        training_loss = 0.0
+        training_loss = training_weak_agreement = 0.0
         training_weighted_loss = 0.0
         training_cross_class = 0.0
         training_penalty = 0.0
@@ -766,7 +787,8 @@ def main():
         sed_training_samples = masked_training_samples = 0
         masked_training_loss = 0.
         clip_iterator = (() if args.sed_only else
-                         batches(train, cache, mean, std, args.batch_size, args.seed + epoch, sampler))
+                         batches(train, cache, mean, std, args.batch_size, args.seed + epoch, sampler,
+                                 include_weak_mask=bool(weak_agreement_weight)))
         sed_iterator = masked_iterator = None
         if args.task_sampling == 'balanced':
             if sed_enabled:
@@ -790,8 +812,10 @@ def main():
                 clip_iterator, sed_iterator, masked_iterator, args.task_sampling):
             if clip_batch is not None:
                 task_updates['clip'] += 1
-                inputs, targets = clip_batch
-                loss, class_loss, penalty, smoothness, weighted_loss, weighted_class_loss, cross_class = train_step(inputs, targets)
+                targets = clip_batch[1]
+                (loss, class_loss, penalty, smoothness, weighted_loss, weighted_class_loss,
+                 cross_class, weak_agreement) = train_step(*clip_batch)
+                training_weak_agreement += float(weak_agreement) * len(targets)
                 training_loss += float(loss) * len(targets)
                 training_weighted_loss += float(weighted_loss) * len(targets)
                 training_cross_class += float(cross_class) * len(targets)
@@ -877,6 +901,13 @@ def main():
             metrics['train_objective'] = (metrics['train_weighted_bce'] + metrics['train_weighted_orthogonality']
                                           + metrics['train_weighted_attention_smoothness']
                                           + metrics['train_weighted_cross_class_orthogonality'])
+            if weak_agreement_weight:
+                agreement = training_weak_agreement / training_samples
+                contribution = weak_agreement_weight * agreement
+                metrics['train_weak_sed_agreement'] = agreement
+                metrics['train_weighted_weak_sed_agreement'] = contribution
+                metrics['train_objective'] += contribution
+                print(f'  Weak-to-SED agreement: loss={agreement:.6f}, weighted={contribution:.6f}', flush=True)
             metrics['validation_objective'] = (metrics['validation_weighted_bce'] + metrics['validation_weighted_orthogonality']
                                                + metrics['validation_weighted_attention_smoothness']
                                                + metrics['validation_weighted_cross_class_orthogonality'])

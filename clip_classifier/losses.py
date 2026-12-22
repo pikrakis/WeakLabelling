@@ -119,3 +119,21 @@ def masked_feature_mse(targets, predictions, masked, valid):
     per_clip = tf.math.divide_no_nan(tf.reduce_sum(squared * selected, axis=1),
                                     tf.reduce_sum(selected, axis=1))
     return tf.reduce_mean(per_clip)
+
+
+def weak_sed_ranking_agreement(targets, clip_logits, frame_logits, valid, weak):
+    """Use confident clip rankings to supervise present–absent SED pairs."""
+    valid = tf.cast(valid[..., None], frame_logits.dtype)
+    scores = tf.math.divide_no_nan(
+        tf.reduce_sum(tf.sigmoid(frame_logits) * valid, axis=1),
+        tf.reduce_sum(valid, axis=1))
+    clip_scores = tf.stop_gradient(tf.sigmoid(clip_logits))
+    present = tf.cast(targets, tf.bool)
+    pairs = present[:, :, None] & ~present[:, None, :] & weak[:, None, None]
+    pairs = tf.cast(pairs, scores.dtype)
+    confidence = tf.nn.relu(clip_scores[:, :, None] - clip_scores[:, None, :])
+    gaps = scores[:, :, None] - scores[:, None, :]
+    penalties = pairs * tf.cast(confidence, scores.dtype) * tf.nn.relu(0.1 - gaps)
+    per_clip = tf.math.divide_no_nan(tf.reduce_sum(penalties, axis=(1, 2)),
+                                     tf.reduce_sum(pairs, axis=(1, 2)))
+    return tf.reduce_mean(per_clip)
