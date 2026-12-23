@@ -769,8 +769,8 @@ def main():
         return
     for epoch in range(start_epoch, args.epochs):
         training_started = time.perf_counter()
-        if args.sed_only:
-            print(f'Epoch {epoch + 1}/{args.epochs}', flush=True)
+        print(f'\nEpoch {epoch + 1}/{args.epochs} — training', flush=True)
+        last_progress = training_started
         training_loss = training_weak_agreement = 0.0
         training_weighted_loss = 0.0
         training_cross_class = 0.0
@@ -843,6 +843,14 @@ def main():
                 mse = masked_step(inputs, original, masked)
                 masked_training_samples += len(original)
                 masked_training_loss += float(mse) * len(original)
+            now = time.perf_counter()
+            if now - last_progress >= 30:
+                print(f'  Training elapsed {now - training_started:.0f}s'
+                      f' | clip batches {task_updates["clip"]}'
+                      f' | SED batches {task_updates["sed"]}'
+                      f' | masked batches {task_updates["masked"]}', flush=True)
+                last_progress = now
+        print(f'  Epoch {epoch + 1}/{args.epochs} — validation started', flush=True)
         validation_started = time.perf_counter()
         training_seconds = validation_started - training_started
         validation_loss, truth, predictions = 0.0, [], []
@@ -933,10 +941,12 @@ def main():
             sed_subtotal = (weighted_sed_bce + weighted_agreement + weighted_negative_agreement
                             + weighted_mixed_pair)
             metrics['train_objective'] += sed_subtotal
-            print(f'  Epoch {epoch + 1}/{args.epochs} SED training loss (weighted): '
-                  f'frame BCE={weighted_sed_bce:.6f}, agreement={weighted_agreement:.6f}, '
-                  f'negative agreement={weighted_negative_agreement:.6f}, '
-                  f'mixed-pair={weighted_mixed_pair:.6f}, SED subtotal={sed_subtotal:.6f}', flush=True)
+            print('  Weighted SED training losses', flush=True)
+            print(f'    Frame BCE          {weighted_sed_bce:.6f}', flush=True)
+            print(f'    Positive agreement {weighted_agreement:.6f}', flush=True)
+            print(f'    Negative agreement {weighted_negative_agreement:.6f}', flush=True)
+            print(f'    Mixed pairs        {weighted_mixed_pair:.6f}', flush=True)
+            print(f'    SED subtotal       {sed_subtotal:.6f}', flush=True)
             metrics['sed_classes'] = {label: dict(
                 train_bce=float(sed_training_class[i] / sed_training_samples),
                 validation_bce=float(sed_validation_class[i] / len(sed_validation)),
@@ -949,10 +959,12 @@ def main():
             print(f'  SED BCE: train={metrics["train_sed_bce"]:.4f}, '
                   f'validation={metrics["validation_sed_bce"]:.4f}; '
                   f'frame macro F1={metrics["sed_frame_macro_f1"]:.4f}', flush=True)
+            print(f'    {"SED class":27} {"Train BCE":>9} {"Val BCE":>9} {"P":>6} {"R":>6} {"F1":>6}', flush=True)
             for label, values in metrics['sed_classes'].items():
-                print(f'    SED {label}: train BCE={values["train_bce"]:.4f}, '
-                      f'val BCE={values["validation_bce"]:.4f}, '
-                      f'P/R/F1={values["precision"]:.3f}/{values["recall"]:.3f}/{values["f1"]:.3f}', flush=True)
+                print(f'    {label:27} {values["train_bce"]:9.4f} '
+                      f'{values["validation_bce"]:9.4f} '
+                      f'{values["precision"]:6.3f} {values["recall"]:6.3f} '
+                      f'{values["f1"]:6.3f}', flush=True)
         if args.include_unlabeled:
             masked_validation_loss = 0.
             for inputs, original, masked in masked_batches(validation, cache, mean, std, args.validation_batch_size,
@@ -965,7 +977,8 @@ def main():
             metrics['train_objective'] += args.masked_feature_weight * metrics['train_masked_feature_mse']
             metrics['validation_objective'] += args.masked_feature_weight * metrics['validation_masked_feature_mse']
             print(f'  Masked feature MSE: train={metrics["train_masked_feature_mse"]:.6f}, '
-                  f'validation={metrics["validation_masked_feature_mse"]:.6f}', flush=True)
+                  f'validation={metrics["validation_masked_feature_mse"]:.6f}\n'
+                  f'    Weighted training contribution={args.masked_feature_weight * metrics["train_masked_feature_mse"]:.6f}', flush=True)
         if not args.sed_only:
             for i, label in enumerate(LABELS):
                 metrics['classes'][label].update(train_bce=float(training_class_loss[i] / training_samples),
