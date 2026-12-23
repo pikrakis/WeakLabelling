@@ -958,3 +958,10 @@ agreement gradient, while clip BCE continues to train the clip head.
 The epoch log reports the raw and weighted agreement losses. Enabling
 this option selects checkpoints and stops early using strong validation
 frame BCE.
+
+Online rendering enables Scaper's clipping correction before reverb. When a
+mixture exceeds the allowed amplitude range, Scaper scales the mixture and
+its events together, preserving their relative levels. This can lower the
+absolute level of the generated clip. The renderer suppresses the expected
+clipping-correction notices and treats invalid SoX integer conversions as
+errors.

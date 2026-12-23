@@ -1,6 +1,7 @@
 """Resample training-only DESED Scaper recipes and render them on demand."""
 import hashlib
 import json
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -68,15 +69,24 @@ class OnlineSynthetic:
 
     def sample(self, epoch, index, audio=True):
         mixer, settings = self._scene(epoch, index)
-        waveform, _, annotations, _ = mixer.generate(
-            audio_path=None, jams_path=None, no_audio=not audio,
-            allow_repeated_label=settings['allow_repeated_label'],
-            allow_repeated_source=settings['allow_repeated_source'],
-            reverb=settings['reverb'], disable_sox_warnings=True,
-            disable_instantiation_warnings=True,
-            peak_normalization=settings.get('peak_normalization', False),
-            fix_clipping=settings.get('fix_clipping', False),
-            quick_pitch_time=settings.get('quick_pitch_time', False))
+        # Scaper normalizes over-range mixtures before the reverb conversion.
+        from scaper.scaper_warnings import ScaperWarning
+        with warnings.catch_warnings():
+            warnings.filterwarnings('ignore', message=r'^Soundscape audio is clipping!$',
+                                    category=ScaperWarning, module=r'^scaper\.core$')
+            warnings.filterwarnings('ignore', message=r'^Peak normalization applied to fix clipping',
+                                    category=ScaperWarning, module=r'^scaper\.core$')
+            warnings.filterwarnings('error', message=r'^invalid value encountered in cast',
+                                    category=RuntimeWarning, module=r'^soxbindings\.effects$')
+            waveform, _, annotations, _ = mixer.generate(
+                audio_path=None, jams_path=None, no_audio=not audio,
+                allow_repeated_label=settings['allow_repeated_label'],
+                allow_repeated_source=settings['allow_repeated_source'],
+                reverb=settings['reverb'], disable_sox_warnings=True,
+                disable_instantiation_warnings=True,
+                peak_normalization=settings.get('peak_normalization', False),
+                fix_clipping=True,
+                quick_pitch_time=settings.get('quick_pitch_time', False))
         record = {'events': [dict(onset=start, offset=end, label=label)
                              for start, end, label in annotations if label in LABELS]}
         rate = FEATURE_CONFIG['sample_rate']
