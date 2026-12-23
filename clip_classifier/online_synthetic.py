@@ -73,6 +73,7 @@ class OnlineSynthetic:
             allow_repeated_label=settings['allow_repeated_label'],
             allow_repeated_source=settings['allow_repeated_source'],
             reverb=settings['reverb'], disable_sox_warnings=True,
+            disable_instantiation_warnings=True,
             peak_normalization=settings.get('peak_normalization', False),
             fix_clipping=settings.get('fix_clipping', False),
             quick_pitch_time=settings.get('quick_pitch_time', False))
