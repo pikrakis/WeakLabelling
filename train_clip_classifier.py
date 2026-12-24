@@ -72,6 +72,8 @@ def main():
     parser.add_argument('--patience', type=int, help='Stop after N epochs without lower validation BCE; default: disabled')
     parser.add_argument('--validation-audio-dir', type=Path)
     parser.add_argument('--validation-metadata', type=Path)
+    parser.add_argument('--validation-start-epoch', type=int, default=1,
+                        help='First epoch to validate after training (1-based, default: 1)')
     parser.add_argument('--validation-fraction', type=float, default=0.2)
     dataset_root = Path(__file__).resolve().parent.parent / 'data/desed_2022'
     parser.add_argument('--include-strong-real', action='store_true',
@@ -178,6 +180,8 @@ def main():
     parser.add_argument('--threshold', type=float, default=0.5,
                         help='Probability threshold for validation F1 (default: 0.5)')
     args = parser.parse_args()
+    if args.validation_start_epoch < 1:
+        parser.error('--validation-start-epoch must be positive')
     if args.masked_only or (args.resume and (args.resume / 'config.json').is_file() and
             json.loads((args.resume / 'config.json').read_text()).get('training_mode') == 'masked-only'):
         if args.online_synthetic_clips or any((args.online_synthetic_jams, args.online_synthetic_foreground,
@@ -651,10 +655,15 @@ def main():
                     args.seed + offset, saved_streams.get(name))
             except ValueError as error:
                 parser.error(str(error))
-    if not args.resume:
-        save_checkpoint(model, args.output_dir, dict(completed_epochs=0, best_validation_bce=best,
-            bad_epochs=0, history=history, target_epochs=args.epochs, patience=args.patience,
+
+    def checkpoint_epoch(completed):
+        save_checkpoint(model, args.output_dir, dict(completed_epochs=completed, best_validation_bce=best,
+            bad_epochs=bad_epochs, history=history, target_epochs=args.epochs, patience=args.patience,
             task_sampling_state={name: stream.state_dict() for name, stream in task_streams.items()}))
+
+    if not args.resume:
+        checkpoint_epoch(0)
+    print(f'Validation starts at epoch {args.validation_start_epoch}', flush=True)
     print(f'Task sampling: {args.task_sampling}', flush=True)
     objective_loss = model.loss
     if isinstance(objective_loss, FrequencyWeightedBCE) != (args.class_weighting == 'balanced'):
@@ -858,6 +867,65 @@ def main():
                       f' | SED batches {task_updates["sed"]}'
                       f' | masked batches {task_updates["masked"]}', flush=True)
                 last_progress = now
+        training_seconds = time.perf_counter() - training_started
+        training_metrics = dict(epoch=epoch + 1, train_objective=0.,
+                                task_updates=task_updates,
+                                task_samples_drawn=dict(clip=training_samples, sed=sed_training_samples,
+                                                        masked=masked_training_samples))
+        if not args.sed_only:
+            training_metrics.update(
+                train_bce=training_loss / training_samples,
+                training_samples_drawn=training_samples,
+                train_weighted_bce=training_weighted_loss / training_samples,
+                train_weighted_orthogonality=training_penalty / training_samples,
+                train_weighted_attention_smoothness=training_smoothness / training_samples,
+                train_weighted_cross_class_orthogonality=training_cross_class / training_samples)
+            training_metrics['train_objective'] = sum(training_metrics[key] for key in (
+                'train_weighted_bce', 'train_weighted_orthogonality',
+                'train_weighted_attention_smoothness', 'train_weighted_cross_class_orthogonality'))
+            if weak_agreement_weight:
+                agreement = training_weak_agreement / training_samples
+                contribution = weak_agreement_weight * agreement
+                training_metrics.update(train_weak_sed_agreement=agreement,
+                                        train_weighted_weak_sed_agreement=contribution)
+                training_metrics['train_objective'] += contribution
+                print(f'  Weak-to-SED agreement: loss={agreement:.6f}, weighted={contribution:.6f}', flush=True)
+        if sed_enabled:
+            training_metrics['train_sed_bce'] = sed_training_loss / sed_training_samples
+            training_metrics['train_sed_weighted_bce'] = sed_training_weighted_bce / sed_training_samples
+            contributions = [('Frame BCE', args.sed_loss_weight * training_metrics['train_sed_weighted_bce'])]
+            for name, total, weight, label in [
+                ('sed_agreement', sed_training_agreement, args.sed_agreement_weight, 'Positive agreement'),
+                ('sed_negative_agreement', sed_training_negative_agreement,
+                 args.sed_negative_agreement_weight, 'Negative agreement'),
+                ('sed_mixed_pair', sed_training_mixed_pair, args.sed_mixed_pair_weight, 'Mixed pairs'),
+            ]:
+                if weight:
+                    training_metrics['train_' + name] = total / sed_training_samples
+                contributions.append((label, weight * total / sed_training_samples))
+            subtotal = sum(value for _, value in contributions)
+            training_metrics['train_objective'] += subtotal
+            print('  Weighted SED training losses', flush=True)
+            for label, value in contributions:
+                print(f'    {label:18} {value:.6f}', flush=True)
+            print(f'    SED subtotal       {subtotal:.6f}', flush=True)
+        if args.include_unlabeled:
+            training_metrics['train_masked_feature_mse'] = masked_training_loss / masked_training_samples
+            training_metrics['train_objective'] += args.masked_feature_weight * training_metrics['train_masked_feature_mse']
+        if not np.isfinite(training_metrics['train_objective']):
+            raise RuntimeError('Nonfinite training loss; run stopped')
+        print(f'  Task updates: {task_updates}; clips drawn: {training_metrics["task_samples_drawn"]}', flush=True)
+        if epoch + 1 < args.validation_start_epoch:
+            training_metrics.update(validation_performed=False, is_new_best=False,
+                                    training_seconds=training_seconds, validation_seconds=0.)
+            history.append(training_metrics)
+            with (args.output_dir / 'history.jsonl').open('a') as output:
+                output.write(json.dumps(training_metrics) + '\n')
+            checkpoint_epoch(epoch + 1)
+            print(f'Epoch {epoch + 1}/{args.epochs}: training objective='
+                  f'{training_metrics["train_objective"]:.6f}, training={training_seconds:.1f}s; '
+                  f'validation starts at epoch {args.validation_start_epoch}', flush=True)
+            continue
         print(f'  Epoch {epoch + 1}/{args.epochs} — validation started', flush=True)
         validation_started = time.perf_counter()
         training_seconds = validation_started - training_started
@@ -901,60 +969,18 @@ def main():
                            validation_bce=validation_loss / len(validation), training_samples_drawn=training_samples)
         if args.sed_only:
             metrics = dict(epoch=epoch + 1, train_objective=0., validation_objective=0.)
-        metrics['task_updates'] = task_updates
-        metrics['task_samples_drawn'] = dict(clip=training_samples, sed=sed_training_samples,
-                                            masked=masked_training_samples)
-        print(f'  Task updates: {task_updates}; clips drawn: {metrics["task_samples_drawn"]}', flush=True)
+        metrics.update(training_metrics, validation_performed=True, validation_objective=0.)
         if not args.sed_only:
-            metrics['train_weighted_bce'] = training_weighted_loss / training_samples
             metrics['validation_weighted_bce'] = validation_weighted_loss / len(validation)
-            metrics['train_weighted_orthogonality'] = training_penalty / training_samples
             metrics['validation_weighted_orthogonality'] = validation_orthogonality / len(validation)
-            metrics['train_weighted_attention_smoothness'] = training_smoothness / training_samples
             metrics['validation_weighted_attention_smoothness'] = validation_smoothness / len(validation)
-            metrics['train_weighted_cross_class_orthogonality'] = training_cross_class / training_samples
             metrics['validation_weighted_cross_class_orthogonality'] = float(head.weighted_cross_class_penalty())
-            metrics['train_objective'] = (metrics['train_weighted_bce'] + metrics['train_weighted_orthogonality']
-                                          + metrics['train_weighted_attention_smoothness']
-                                          + metrics['train_weighted_cross_class_orthogonality'])
-            if weak_agreement_weight:
-                agreement = training_weak_agreement / training_samples
-                contribution = weak_agreement_weight * agreement
-                metrics['train_weak_sed_agreement'] = agreement
-                metrics['train_weighted_weak_sed_agreement'] = contribution
-                metrics['train_objective'] += contribution
-                print(f'  Weak-to-SED agreement: loss={agreement:.6f}, weighted={contribution:.6f}', flush=True)
             metrics['validation_objective'] = (metrics['validation_weighted_bce'] + metrics['validation_weighted_orthogonality']
                                                + metrics['validation_weighted_attention_smoothness']
                                                + metrics['validation_weighted_cross_class_orthogonality'])
         if sed_enabled:
-            metrics['train_sed_bce'] = sed_training_loss / sed_training_samples
             metrics['validation_sed_bce'] = sed_validation_loss / len(sed_validation)
-            metrics['train_sed_weighted_bce'] = sed_training_weighted_bce / sed_training_samples
-            weighted_sed_bce = args.sed_loss_weight * metrics['train_sed_weighted_bce']
-            weighted_agreement = 0.
-            weighted_mixed_pair = 0.
-            weighted_negative_agreement = 0.
             metrics['validation_objective'] += args.sed_loss_weight * metrics['validation_sed_bce']
-            if args.sed_agreement_weight:
-                metrics['train_sed_agreement'] = sed_training_agreement / sed_training_samples
-                weighted_agreement = args.sed_agreement_weight * metrics['train_sed_agreement']
-            if args.sed_mixed_pair_weight:
-                metrics['train_sed_mixed_pair'] = sed_training_mixed_pair / sed_training_samples
-                weighted_mixed_pair = args.sed_mixed_pair_weight * metrics['train_sed_mixed_pair']
-            if args.sed_negative_agreement_weight:
-                metrics['train_sed_negative_agreement'] = sed_training_negative_agreement / sed_training_samples
-                weighted_negative_agreement = (args.sed_negative_agreement_weight
-                                               * metrics['train_sed_negative_agreement'])
-            sed_subtotal = (weighted_sed_bce + weighted_agreement + weighted_negative_agreement
-                            + weighted_mixed_pair)
-            metrics['train_objective'] += sed_subtotal
-            print('  Weighted SED training losses', flush=True)
-            print(f'    Frame BCE          {weighted_sed_bce:.6f}', flush=True)
-            print(f'    Positive agreement {weighted_agreement:.6f}', flush=True)
-            print(f'    Negative agreement {weighted_negative_agreement:.6f}', flush=True)
-            print(f'    Mixed pairs        {weighted_mixed_pair:.6f}', flush=True)
-            print(f'    SED subtotal       {sed_subtotal:.6f}', flush=True)
             metrics['sed_classes'] = {label: dict(
                 train_bce=float(sed_training_class[i] / sed_training_samples),
                 validation_bce=float(sed_validation_class[i] / len(sed_validation)),
@@ -980,9 +1006,7 @@ def main():
                 predicted = masked_view(inputs, training=False)
                 mse = masked_feature_mse(original, predicted, masked, inputs['valid_frames'])
                 masked_validation_loss += float(mse) * len(original)
-            metrics['train_masked_feature_mse'] = masked_training_loss / masked_training_samples
             metrics['validation_masked_feature_mse'] = masked_validation_loss / len(validation)
-            metrics['train_objective'] += args.masked_feature_weight * metrics['train_masked_feature_mse']
             metrics['validation_objective'] += args.masked_feature_weight * metrics['validation_masked_feature_mse']
             print(f'  Masked feature MSE: train={metrics["train_masked_feature_mse"]:.6f}, '
                   f'validation={metrics["validation_masked_feature_mse"]:.6f}\n'
@@ -1005,7 +1029,9 @@ def main():
             metrics['validation_bce'] = metrics['validation_sed_bce']
             metrics['macro_f1'] = metrics['sed_frame_macro_f1']
         new_best = metrics[selection_loss] < best
-        best_record = metrics if new_best else min(history, key=lambda row: row[selection_loss])
+        best_record = (metrics if new_best else
+                       min((row for row in history if selection_loss in row),
+                           key=lambda row: row[selection_loss]))
         metrics.update(best_epoch=best_record['epoch'],
                        best_validation_bce=best_record[selection_loss],
                        best_macro_f1=best_record[selection_f1], is_new_best=new_best)
@@ -1049,11 +1075,7 @@ def main():
         else:
             bad_epochs += 1
         history.append(metrics)
-        save_checkpoint(model, args.output_dir, dict(completed_epochs=epoch+1, best_validation_bce=best,
-                                                    bad_epochs=bad_epochs, history=history,
-                                                    target_epochs=args.epochs, patience=args.patience,
-                                                    task_sampling_state={name: stream.state_dict()
-                                                        for name, stream in task_streams.items()}))
+        checkpoint_epoch(epoch + 1)
         selection_label = 'frame BCE' if select_sed else 'clip BCE'
         print(f'  Best so far: epoch {metrics["best_epoch"]} | '
               f'validation {selection_label}={metrics["best_validation_bce"]:.4f} | '
@@ -1063,7 +1085,10 @@ def main():
         if args.patience is not None and bad_epochs >= args.patience:
             print(f'Early stopping: validation {selection_label} has not improved for {bad_epochs} epochs.', flush=True)
             break
-    print(f'Best model: {args.output_dir / "best.keras"}', flush=True)
+    if (args.output_dir / 'best.keras').is_file():
+        print(f'Best model: {args.output_dir / "best.keras"}', flush=True)
+    else:
+        print(f'Latest checkpoint: {args.output_dir / "last.keras"}; validation has not started yet.', flush=True)
 
 
 if __name__ == '__main__':

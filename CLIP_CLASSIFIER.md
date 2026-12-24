@@ -974,3 +974,13 @@ A bounded queue holds at most two batches of pending clips. Results are
 assembled in the original shuffled order, so the epoch seed and clip
 contents are independent of worker count. Set the option to 1 to use one
 background thread. Worker count can also be changed when resuming a run.
+
+Use `--validation-start-epoch 20` to run the first validation after training
+epoch 20, then validate after every subsequent epoch. The default is 1.
+Earlier epochs still report training losses and save `last.keras` with the
+optimizer state. Checkpoint selection and patience begin with the first
+validation result. History rows for skipped epochs have
+`validation_performed: false` and omit validation metrics. The schedule is
+saved in the run configuration and restored on resume. This option also
+applies to masked-only pretraining. If training ends before validation starts,
+the run has a resumable last checkpoint and has yet to select a best model.

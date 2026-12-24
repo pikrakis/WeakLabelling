@@ -199,6 +199,8 @@ def run_masked_pretraining(args, parser):
         updates = 0
         for name, records, seed in [('train',train,args.seed+epoch),
                                     ('validation',validation,args.seed+1000000000)]:
+            if name == 'validation' and epoch + 1 < args.validation_start_epoch:
+                continue
             total = 0.
             for inputs, original, masked in masked_batches(records,cache,mean,std,args.batch_size,
                                                            seed,args.mask_fraction,args.mask_span_frames):
@@ -211,18 +213,30 @@ def run_masked_pretraining(args, parser):
             totals[name] = total/len(records)
         if not np.isfinite(list(totals.values())).all():
             raise RuntimeError('Nonfinite masked pretraining loss')
+        if 'validation' not in totals:
+            row = dict(epoch=epoch+1, train_masked_feature_mse=totals['train'],
+                       train_objective=args.masked_feature_weight*totals['train'],
+                       task_updates=dict(clip=0, sed=0, masked=updates),
+                       validation_performed=False, is_new_best=False)
+            history.append(row)
+            (args.output_dir/'history.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in history))
+            checkpoint(epoch+1)
+            print(f'Epoch {epoch+1}/{args.epochs}: masked MSE train={totals["train"]:.6f}; '
+                  f'validation starts at epoch {args.validation_start_epoch}', flush=True)
+            continue
         improved = totals['validation'] < best
         row = dict(epoch=epoch+1, train_masked_feature_mse=totals['train'],
                    validation_masked_feature_mse=totals['validation'],
                    train_objective=args.masked_feature_weight*totals['train'],
                    validation_objective=args.masked_feature_weight*totals['validation'],
-                   task_updates=dict(clip=0,sed=0,masked=updates), is_new_best=improved)
+                   task_updates=dict(clip=0,sed=0,masked=updates), validation_performed=True, is_new_best=improved)
         if improved:
             best, bad = totals['validation'], 0
             row['best_epoch'] = epoch+1
         else:
             bad += 1
-            row['best_epoch'] = min(history,key=lambda r:r['validation_masked_feature_mse'])['epoch']
+            row['best_epoch'] = min((r for r in history if 'validation_masked_feature_mse' in r),
+                                    key=lambda r:r['validation_masked_feature_mse'])['epoch']
         row['best_validation_mse'] = best
         if improved:
             model.save(args.output_dir/'best.keras')
@@ -236,4 +250,7 @@ def run_masked_pretraining(args, parser):
         if args.patience is not None and bad >= args.patience:
             print('Early stopping on masked validation MSE.',flush=True)
             break
-    print(f'Best pretrained model: {args.output_dir / "best.keras"}',flush=True)
+    if (args.output_dir/'best.keras').is_file():
+        print(f'Best pretrained model: {args.output_dir / "best.keras"}',flush=True)
+    else:
+        print(f'Latest checkpoint: {args.output_dir / "last.keras"}; validation has not started yet.',flush=True)
