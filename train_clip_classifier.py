@@ -88,6 +88,8 @@ def main():
                         default=dataset_root / 'dcase_synth/metadata/train/synthetic21_train/soundscapes.tsv')
     parser.add_argument('--online-synthetic-clips', type=int, default=0,
                         help='Generate this many strongly labeled Scaper clips per training epoch')
+    parser.add_argument('--online-synthetic-workers', type=int, default=4,
+                        help='CPU processes preparing online SED clips (default: 4; 1 uses a thread)')
     parser.add_argument('--online-synthetic-jams', type=Path,
                         help='Directory containing DESED training JAMS with original Scaper specs')
     parser.add_argument('--online-synthetic-foreground', type=Path,
@@ -195,10 +197,11 @@ def main():
         if (saved_config.get('loss_reduction') != 'sum_over_classes_mean_over_batch'
                 or saved_config.get('features') != FEATURE_CONFIG or saved_config.get('labels') != LABELS):
             parser.error('Saved objective, preprocessing, or label order does not match this implementation')
-        allowed = {'resume', 'epochs', 'patience', 'feature_cache_dir', 'validation_batch_size'}
+        allowed = {'resume', 'epochs', 'patience', 'feature_cache_dir', 'validation_batch_size',
+                   'online_synthetic_workers'}
         for token in sys.argv[1:]:
             if token.startswith('--') and token.split('=')[0][2:].replace('-', '_') not in allowed:
-                parser.error('With --resume, only --epochs, --patience, --feature-cache-dir, and --validation-batch-size may be supplied; other settings '
+                parser.error('With --resume, only --epochs, --patience, --feature-cache-dir, --validation-batch-size, and --online-synthetic-workers may be supplied; other settings '
                              'come from the saved configuration')
         supplied = {token.split('=')[0] for token in sys.argv[1:]}
         for key in vars(args):
@@ -219,6 +222,8 @@ def main():
             args.patience = saved_config.get('patience')
         if '--validation-batch-size' not in supplied:
             args.validation_batch_size = saved_config.get('validation_batch_size')
+        if '--online-synthetic-workers' not in supplied:
+            args.online_synthetic_workers = saved_config.get('online_synthetic_workers', 4)
     elif not args.output_dir or (not args.sed_only and not all((args.audio_dir, args.metadata))):
         parser.error('--audio-dir, --metadata, and --output-dir are required for a new run')
     if args.validation_batch_size is None:
@@ -279,6 +284,8 @@ def main():
     if args.mask_span_frames < 1 or args.masked_hidden_units < 1:
         parser.error('--mask-span-frames and --masked-hidden-units must be positive')
     online = None
+    if args.online_synthetic_workers < 1:
+        parser.error('--online-synthetic-workers must be positive')
     online_count = args.online_synthetic_clips
     online_paths = (args.online_synthetic_jams, args.online_synthetic_foreground,
                     args.online_synthetic_background)
@@ -433,7 +440,8 @@ def main():
         if args.resume and saved_config.get('online_synthetic_recipe_sha256') != online.fingerprint:
             parser.error('Online synthetic training JAMS changed since this run was created')
         print(f'Online synthetic SED: {len(online.recipes)} training recipes; '
-              f'{online_count} generated clips per epoch', flush=True)
+              f'{online_count} generated clips per epoch; '
+              f'CPU workers={args.online_synthetic_workers}, prefetch=2 batches', flush=True)
     if weak_agreement_weight and not any(r.get('source', 'weak') == 'weak' for r in train):
         parser.error('--weak-sed-agreement-weight requires available weak training clips')
     if weak_agreement_weight and not (sed_train or online_count):
@@ -801,7 +809,7 @@ def main():
         else:
             if online:
                 sed_iterator = online.batches(sed_train, cache, mean, std, args.batch_size,
-                                              online_count, epoch)
+                                              online_count, epoch, workers=args.online_synthetic_workers)
             elif sed_enabled:
                 sed_iterator = sed_batches(sed_train, cache, mean, std, args.batch_size,
                                            args.seed + epoch, sampler=sampler if args.sed_only else None)

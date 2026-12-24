@@ -933,8 +933,9 @@ replacement and rerolls its original stochastic parameters. The recipe
 retains its source files and event composition. Scaper produces time
 annotations alongside the waveform. The feature extraction, padding and
 frame target convention are the same as for real strong audio. The renderer
-prefetches one batch on the CPU and keeps generated features out of the disk
-cache. Validation uses the usual fixed validation recordings.
+prepares clips across four CPU processes, prefetches up to two batches, and
+keeps generated features out of the disk cache. Validation uses the usual
+fixed validation recordings.
 
 With `--sed-class-weighting balanced`, training combines on-disk frame counts
 with a fixed estimate from 512 online recipe draws scaled to the requested
@@ -965,3 +966,11 @@ its events together, preserving their relative levels. This can lower the
 absolute level of the generated clip. The renderer suppresses the expected
 clipping-correction notices and treats invalid SoX integer conversions as
 errors.
+
+Use `--online-synthetic-workers 4` to configure parallel CPU preparation.
+Workers render independent clips, including resampling and log-mel extraction.
+Each worker limits numerical libraries to one thread and runs without a GPU.
+A bounded queue holds at most two batches of pending clips. Results are
+assembled in the original shuffled order, so the epoch seed and clip
+contents are independent of worker count. Set the option to 1 to use one
+background thread. Worker count can also be changed when resuming a run.
