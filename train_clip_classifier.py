@@ -747,6 +747,10 @@ def main():
         return bce, per_class, logits
 
     @tf.function(reduce_retracing=True)
+    def sed_validation_step(inputs, targets):
+        return sed_terms(inputs, targets, training=False)
+
+    @tf.function(reduce_retracing=True)
     def sed_step(inputs, targets):
         with sed_loss_scope(), tf.GradientTape() as tape:
             agreement = tf.constant(0., tf.float32)
@@ -969,8 +973,12 @@ def main():
         sed_tp = np.zeros(len(LABELS), dtype=np.int64)
         sed_fp, sed_fn = sed_tp.copy(), sed_tp.copy()
         if sed_enabled:
-            for inputs, frame_truth in sed_batches(sed_validation, cache, mean, std, args.validation_batch_size):
-                sed_loss, sed_class, frame_logits = sed_terms(inputs, frame_truth)
+            validation_batches = math.ceil(len(sed_validation) / args.validation_batch_size)
+            print(f'  SED validation: 0/{validation_batches} batches', flush=True)
+            last_validation_progress = time.perf_counter()
+            for validation_batch, (inputs, frame_truth) in enumerate(
+                    sed_batches(sed_validation, cache, mean, std, args.validation_batch_size), 1):
+                sed_loss, sed_class, frame_logits = sed_validation_step(inputs, frame_truth)
                 sed_validation_loss += float(sed_loss) * len(frame_truth)
                 sed_validation_class += sed_class.numpy() * len(frame_truth)
                 mask = inputs['valid_frames'][..., None]
@@ -979,6 +987,11 @@ def main():
                 sed_tp += (predicted & actual & mask).sum(axis=(0, 1))
                 sed_fp += (predicted & ~actual & mask).sum(axis=(0, 1))
                 sed_fn += (~predicted & actual & mask).sum(axis=(0, 1))
+                now = time.perf_counter()
+                if now - last_validation_progress >= 30 or validation_batch == validation_batches:
+                    print(f'  SED validation: {validation_batch}/{validation_batches} batches'
+                          f' | elapsed {now - validation_started:.0f}s', flush=True)
+                    last_validation_progress = now
         if not args.sed_only:
             targets, probabilities = np.concatenate(truth), np.concatenate(predictions)
             metrics = clip_metrics(targets, probabilities, threshold=args.threshold)

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 
 import numpy as np
 import soundfile as sf
@@ -40,6 +41,18 @@ class TransformerSEDTests(unittest.TestCase):
             np.testing.assert_allclose(free[:, t], reference[:, t], atol=1e-5)
             mask = tf.one_hot(t, 5)[None, :, None]
             labels += mask * tf.sigmoid(free[:, t:t+1])
+
+    def test_initial_step_avoids_singleton_softmax_warning(self):
+        head = TransformerSED(classes=2, dimension=8, layers=1, heads=2,
+                              feedforward=16, dropout=.1)
+        features = tf.ones((2, 4, 6))
+        valid = tf.ones((2, 4), tf.bool)
+        with warnings.catch_warnings(record=True) as captured:
+            warnings.simplefilter('always')
+            head([features, valid], training=False)
+            output = head.decode(features, valid, training=True)
+        self.assertTrue(np.isfinite(output.numpy()).all())
+        self.assertFalse(any('softmax over axis' in str(item.message) for item in captured))
 
     def test_padding_and_gradients(self):
         head = self.head()

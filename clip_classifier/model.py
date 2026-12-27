@@ -680,9 +680,22 @@ class SEDDecoderBlock(tf.keras.layers.Layer):
                             tf.fill([tf.shape(hidden)[0]], t)], axis=1)
         keys = tf.tensor_scatter_nd_update(cache[0], indices, keys[:, 0])
         values = tf.tensor_scatter_nd_update(cache[1], indices, values[:, 0])
-        attended, _ = self.self_attention._compute_attention(
-            queries, keys[:, :t + 1], values[:, :t + 1],
-            attention_mask=valid[:, None, :t + 1], training=training)
+        def first_position():
+            # A single valid key has probability one. Preserve attention
+            # dropout without applying softmax to a singleton dimension.
+            weights = tf.broadcast_to(
+                tf.cast(valid[:, None, None, :1], values.dtype),
+                [tf.shape(hidden)[0], self.heads, 1, 1])
+            weights = self.self_attention._dropout_layer(weights, training=training)
+            return values[:, :1] * tf.transpose(weights, [0, 2, 1, 3])
+
+        def later_positions():
+            attended, _ = self.self_attention._compute_attention(
+                queries, keys[:, :t + 1], values[:, :t + 1],
+                attention_mask=valid[:, None, :t + 1], training=training)
+            return attended
+
+        attended = tf.cond(tf.equal(t, 0), first_position, later_positions)
         hidden = hidden + self.drop1(self.self_attention.output_dense(attended), training=training)
         queries = self.cross_attention.query_dense(self.norm2(hidden))
         context, _ = self.cross_attention._compute_attention(
