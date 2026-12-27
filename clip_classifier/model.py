@@ -624,6 +624,156 @@ class AutoregressiveSED(tf.keras.layers.Layer):
         return dict(super().get_config(), classes=self.classes, hidden_units=self.hidden_units)
 
 
+@tf.keras.utils.register_keras_serializable(package='ClipClassifier')
+class SEDDecoderBlock(tf.keras.layers.Layer):
+    """Causal label self-attention followed by attention to encoder frames."""
+    def __init__(self, dimension, heads, feedforward, dropout=0.1, **kwargs):
+        super().__init__(**kwargs)
+        self.dimension, self.heads = dimension, heads
+        self.feedforward, self.dropout_rate = feedforward, dropout
+        self.norm1 = tf.keras.layers.LayerNormalization(epsilon=1e-6)
+        self.norm2 = tf.keras.layers.LayerNormalization(epsilon=1e-6)
+        self.norm3 = tf.keras.layers.LayerNormalization(epsilon=1e-6)
+        options = dict(num_heads=heads, key_dim=dimension // heads, dropout=dropout)
+        self.self_attention = tf.keras.layers.MultiHeadAttention(**options)
+        self.cross_attention = tf.keras.layers.MultiHeadAttention(**options)
+        self.ffn = tf.keras.Sequential([
+            tf.keras.layers.Dense(feedforward, activation='gelu'),
+            tf.keras.layers.Dropout(dropout),
+            tf.keras.layers.Dense(dimension)])
+        self.drop1 = tf.keras.layers.Dropout(dropout)
+        self.drop2 = tf.keras.layers.Dropout(dropout)
+        self.drop3 = tf.keras.layers.Dropout(dropout)
+
+    def build(self, input_shape):
+        shape, memory_shape, _ = input_shape
+        for norm in (self.norm1, self.norm2, self.norm3):
+            norm.build(shape)
+        self.self_attention.build(shape, shape)
+        self.cross_attention.build(shape, memory_shape)
+        self.ffn.build(shape)
+        super().build(input_shape)
+
+    def _finish(self, hidden, context, valid, training):
+        hidden = hidden + self.drop2(context, training=training)
+        hidden = hidden + self.drop3(self.ffn(self.norm3(hidden), training=training), training=training)
+        return tf.where(valid[..., None], hidden, tf.zeros_like(hidden))
+
+    def call(self, inputs, training=False):
+        hidden, memory, valid = inputs
+        normalized = self.norm1(hidden)
+        attended = self.self_attention(
+            normalized, normalized, attention_mask=valid[:, None, :],
+            use_causal_mask=True, training=training)
+        hidden = hidden + self.drop1(attended, training=training)
+        context = self.cross_attention(
+            self.norm2(hidden), memory, attention_mask=valid[:, None, :], training=training)
+        return self._finish(hidden, context, valid, training)
+
+    def step(self, hidden, memory_keys, memory_values, valid, t, cache, training):
+        # Use the same MHA projections and computation as the parallel pass.
+        normalized = self.norm1(hidden)
+        queries = self.self_attention.query_dense(normalized)
+        keys = self.self_attention.key_dense(normalized)
+        values = self.self_attention.value_dense(normalized)
+        indices = tf.stack([tf.range(tf.shape(hidden)[0]),
+                            tf.fill([tf.shape(hidden)[0]], t)], axis=1)
+        keys = tf.tensor_scatter_nd_update(cache[0], indices, keys[:, 0])
+        values = tf.tensor_scatter_nd_update(cache[1], indices, values[:, 0])
+        attended, _ = self.self_attention._compute_attention(
+            queries, keys[:, :t + 1], values[:, :t + 1],
+            attention_mask=valid[:, None, :t + 1], training=training)
+        hidden = hidden + self.drop1(self.self_attention.output_dense(attended), training=training)
+        queries = self.cross_attention.query_dense(self.norm2(hidden))
+        context, _ = self.cross_attention._compute_attention(
+            queries, memory_keys, memory_values,
+            attention_mask=valid[:, None, :], training=training)
+        context = self.cross_attention.output_dense(context)
+        return self._finish(hidden, context, valid[:, t:t + 1], training), (keys, values)
+
+    def get_config(self):
+        return dict(super().get_config(), dimension=self.dimension, heads=self.heads,
+                    feedforward=self.feedforward, dropout=self.dropout_rate)
+
+
+@tf.keras.utils.register_keras_serializable(package='ClipClassifier')
+class TransformerSED(tf.keras.layers.Layer):
+    """Teacher-forced training and cached autoregressive multi-label inference."""
+    def __init__(self, classes=10, dimension=128, layers=2, heads=4,
+                 feedforward=512, dropout=0.1, **kwargs):
+        super().__init__(**kwargs)
+        if min(classes, dimension, layers, heads, feedforward) < 1 or dimension % heads:
+            raise ValueError('Decoder needs positive sizes and dimension divisible by heads')
+        if not 0 <= dropout < 1:
+            raise ValueError('Decoder dropout must be in [0,1)')
+        self.classes, self.dimension, self.layers = classes, dimension, layers
+        self.heads, self.feedforward, self.dropout_rate = heads, feedforward, dropout
+        self.label_projection = tf.keras.layers.Dense(dimension)
+        self.memory_projection = tf.keras.layers.Dense(dimension)
+        self.position = PositionEncoding()
+        self.blocks = [SEDDecoderBlock(dimension, heads, feedforward, dropout)
+                       for _ in range(layers)]
+        self.output_norm = tf.keras.layers.LayerNormalization(epsilon=1e-6)
+        self.classifier = tf.keras.layers.Dense(classes)
+
+    def build(self, input_shape):
+        shape = (None, None, self.dimension)
+        self.label_projection.build((None, None, self.classes))
+        self.memory_projection.build(input_shape[0])
+        for block in self.blocks:
+            block.build([shape, shape, input_shape[1]])
+        self.output_norm.build(shape)
+        self.classifier.build(shape)
+        super().build(input_shape)
+
+    def decode(self, features, valid, targets=None, training=False):
+        if not self.built:
+            self.build([features.shape, valid.shape])
+        memory = self.memory_projection(features)
+        if targets is not None:
+            teacher = tf.concat([tf.zeros_like(targets[:, :1]), targets[:, :-1]], axis=1)
+            hidden = self.position([self.label_projection(tf.cast(teacher, features.dtype)), valid])
+            for block in self.blocks:
+                hidden = block([hidden, memory, valid], training=training)
+            logits = self.classifier(self.output_norm(hidden))
+            return tf.where(valid[..., None], logits, tf.zeros_like(logits))
+
+        batch, steps = tf.shape(features)[0], tf.shape(features)[1]
+        positions = self.position([tf.zeros_like(memory), valid])
+        previous = tf.zeros((batch, self.classes), dtype=features.dtype)
+        cache_shape = [batch, steps, self.heads, self.dimension // self.heads]
+        caches = tuple((tf.zeros(cache_shape, features.dtype), tf.zeros(cache_shape, features.dtype))
+                       for _ in self.blocks)
+        memories = tuple((block.cross_attention.key_dense(memory),
+                          block.cross_attention.value_dense(memory)) for block in self.blocks)
+        outputs = tf.TensorArray(features.dtype, size=steps)
+
+        def body(t, previous, caches, outputs):
+            hidden = self.label_projection(previous[:, None]) + positions[:, t:t + 1]
+            updated = []
+            for block, cached, projected in zip(self.blocks, caches, memories):
+                hidden, cached = block.step(hidden, projected[0], projected[1],
+                                            valid, t, cached, training)
+                updated.append(cached)
+            logits = self.classifier(self.output_norm(hidden))[:, 0]
+            active = valid[:, t, None]
+            previous = tf.where(active, tf.sigmoid(logits), previous)
+            logits = tf.where(active, logits, tf.zeros_like(logits))
+            return t + 1, previous, tuple(updated), outputs.write(t, logits)
+
+        _, _, _, outputs = tf.while_loop(
+            lambda t, *_: t < steps, body, (tf.constant(0), previous, caches, outputs))
+        return tf.transpose(outputs.stack(), [1, 0, 2])
+
+    def call(self, inputs, training=False):
+        return self.decode(inputs[0], inputs[1], training=training)
+
+    def get_config(self):
+        return dict(super().get_config(), classes=self.classes, dimension=self.dimension,
+                    layers=self.layers, heads=self.heads, feedforward=self.feedforward,
+                    dropout=self.dropout_rate)
+
+
 def build_inspection_model(model):
     """Keep ALL class logits, but expose only classes that actually use attention."""
     clip_output = model.output[0] if isinstance(model.output, list) else model.output
@@ -640,7 +790,9 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
                  input_context_pooling='linear_power', input_std=None, query_dictionary_size=0,
                  pooling='attention', selection_threshold=0.5, selection_hidden_units=128,
                  selection_continuity_weight=0.0, transformer_devices=None,
-                 attention_distance_bias=0.0):
+                 attention_distance_bias=0.0, sed_decoder_dimension=128,
+                 sed_decoder_layers=2, sed_decoder_heads=4, sed_decoder_feedforward=512,
+                 sed_decoder_dropout=0.1):
     """Return classifier and an inspection model sharing all parameters.
 
     For input contexts, input_std must match the per-bin standard deviations
@@ -648,8 +800,8 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
     """
     if min(features, classes, dimension, layers) <= 0:
         raise ValueError('Model dimensions and layer count must be positive')
-    if sed_decoder not in ('linear', 'autoregressive'):
-        raise ValueError('sed_decoder must be linear or autoregressive')
+    if sed_decoder not in ('linear', 'autoregressive', 'transformer'):
+        raise ValueError('sed_decoder must be linear, autoregressive, or transformer')
     if sed_hidden_units < 1:
         raise ValueError('sed_hidden_units must be positive')
     if encoder not in ('transformer', 'bigru'):
@@ -727,7 +879,12 @@ def build_models(features=128, classes=10, dimension=128, heads=4, layers=2,
     model_inputs = {'features': inputs, 'valid_frames': valid}
     outputs = [logits]
     if sed_head:
-        if sed_decoder == 'autoregressive':
+        if sed_decoder == 'transformer':
+            outputs.append(TransformerSED(
+                classes=classes, dimension=sed_decoder_dimension, layers=sed_decoder_layers,
+                heads=sed_decoder_heads, feedforward=sed_decoder_feedforward,
+                dropout=sed_decoder_dropout, name='sed_logits')([hidden, valid]))
+        elif sed_decoder == 'autoregressive':
             outputs.append(AutoregressiveSED(classes, sed_hidden_units, name='sed_logits')([hidden, valid]))
         else:
             outputs.append(place(tf.keras.layers.Dense(classes, name='sed_logits'),

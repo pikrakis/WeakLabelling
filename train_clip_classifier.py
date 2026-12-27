@@ -100,10 +100,15 @@ def main():
                         help='DESED training background soundbank (label subdirectories)')
     parser.add_argument('--strong-real-task', choices=['clip', 'sed', 'both'], default='clip')
     parser.add_argument('--synthetic-task', choices=['clip', 'sed', 'both'], default='clip')
-    parser.add_argument('--sed-head', choices=['linear', 'autoregressive'], default='linear',
-                        help='SED decoder; autoregressive uses teacher forcing only during training')
+    parser.add_argument('--sed-head', choices=['linear', 'autoregressive', 'transformer'], default='linear',
+                        help='SED decoder; GRU and Transformer decoders use teacher forcing during strong training')
     parser.add_argument('--sed-hidden-units', type=int, default=128,
                         help='GRU units in autoregressive SED decoder (default: 128)')
+    parser.add_argument('--sed-decoder-dimension', type=int, default=128)
+    parser.add_argument('--sed-decoder-layers', type=int, default=2)
+    parser.add_argument('--sed-decoder-heads', type=int, default=4)
+    parser.add_argument('--sed-decoder-feedforward', type=int, default=512)
+    parser.add_argument('--sed-decoder-dropout', type=float, default=0.1)
     parser.add_argument('--sed-loss-weight', type=float, default=1.0,
                         help='Weight of frame BCE: sum classes, mean valid frames per clip, mean clips')
     parser.add_argument('--sed-class-weighting', choices=['none', 'balanced'], default='none',
@@ -324,8 +329,8 @@ def main():
             parser.error('--sed-only requires strong sources assigned to sed and exhaustive task sampling')
     if args.sed_hidden_units < 1:
         parser.error('--sed-hidden-units must be positive')
-    if args.sed_head == 'autoregressive' and not sed_enabled:
-        parser.error('--sed-head autoregressive requires an included dataset assigned to sed or both')
+    if args.sed_head in ('autoregressive', 'transformer') and not sed_enabled:
+        parser.error('Autoregressive SED decoders require an included dataset assigned to sed or both')
     if args.select_by_sed_validation and not sed_enabled:
         parser.error('--select-by-sed-validation requires frame-level SED training')
     weak_agreement_weight = args.weak_sed_agreement_weight
@@ -336,6 +341,13 @@ def main():
     select_sed = args.sed_only or args.select_by_sed_validation or bool(weak_agreement_weight)
     selection_loss = 'validation_sed_bce' if select_sed else 'validation_bce'
     selection_f1 = 'sed_frame_macro_f1' if select_sed else 'macro_f1'
+    if args.sed_head == 'transformer':
+        if (min(args.sed_decoder_dimension, args.sed_decoder_layers, args.sed_decoder_heads,
+                args.sed_decoder_feedforward) < 1
+                or args.sed_decoder_dimension % args.sed_decoder_heads):
+            parser.error('Transformer decoder needs positive sizes and dimension divisible by heads')
+        if not math.isfinite(args.sed_decoder_dropout) or not 0 <= args.sed_decoder_dropout < 1:
+            parser.error('--sed-decoder-dropout must be in [0,1)')
     if sed_enabled and not args.validation_metadata:
         parser.error('SED requires explicit validation metadata with onset/offset annotations')
     if not math.isfinite(args.attention_distance_bias) or args.attention_distance_bias < 0:
@@ -629,6 +641,11 @@ def main():
                                 sed_head=sed_enabled, masked_feature_head=args.include_unlabeled,
                                 masked_hidden_units=args.masked_hidden_units,
                                 sed_decoder=args.sed_head, sed_hidden_units=args.sed_hidden_units,
+                                sed_decoder_dimension=args.sed_decoder_dimension,
+                                sed_decoder_layers=args.sed_decoder_layers,
+                                sed_decoder_heads=args.sed_decoder_heads,
+                                sed_decoder_feedforward=args.sed_decoder_feedforward,
+                                sed_decoder_dropout=args.sed_decoder_dropout,
                                 transformer_devices=transformer_devices,
                                 attention_distance_bias=args.attention_distance_bias)
         if pretrained is not None:
@@ -707,12 +724,12 @@ def main():
     if sed_enabled:
         sed_layer = model.get_layer('sed_logits')
         sed_view = tf.keras.Model(model.input, sed_layer.output)
-        if args.sed_head == 'autoregressive':
+        if args.sed_head in ('autoregressive', 'transformer'):
             sed_features_view = tf.keras.Model(model.input, sed_layer.input[0])
 
         if sed_pair_losses:
             attention_block = model.get_layer(f'transformer_{args.layers - 1}')
-            prediction_tensor = (sed_layer.input[0] if args.sed_head == 'autoregressive'
+            prediction_tensor = (sed_layer.input[0] if args.sed_head in ('autoregressive', 'transformer')
                                  else sed_layer.output)
             pair_loss_view = tf.keras.Model(model.input, [prediction_tensor, attention_block.input[0]])
 
@@ -720,7 +737,7 @@ def main():
         return tf.device(transformer_devices[-1]) if transformer_devices else nullcontext()
 
     def sed_terms(inputs, targets, training=False):
-        if args.sed_head == 'autoregressive' and training:
+        if args.sed_head in ('autoregressive', 'transformer') and training:
             features = sed_features_view(inputs, training=True)
             logits = sed_layer.decode(features, inputs['valid_frames'], targets=targets, training=True)
         else:
@@ -736,7 +753,7 @@ def main():
             negative_agreement = tf.constant(0., tf.float32)
             mixed_pair = tf.constant(0., tf.float32)
             if sed_pair_losses:
-                autoregressive = args.sed_head == 'autoregressive'
+                autoregressive = args.sed_head in ('autoregressive', 'transformer')
                 prediction, attention_input = pair_loss_view(inputs, training=autoregressive)
                 valid = inputs['valid_frames']
                 logits = (sed_layer.decode(prediction, valid, targets=targets, training=True)

@@ -984,3 +984,35 @@ validation result. History rows for skipped epochs have
 saved in the run configuration and restored on resume. This option also
 applies to masked-only pretraining. If training ends before validation starts,
 the run has a resumable last checkpoint and has yet to select a best model.
+
+### Transformer SED decoder
+
+Select `--sed-head transformer` to replace the frame classifier with a
+Transformer decoder. Its settings are independent of the encoder.
+
+```bash
+  --sed-head transformer \
+  --sed-decoder-dimension 128 \
+  --sed-decoder-layers 2 \
+  --sed-decoder-heads 4 \
+  --sed-decoder-feedforward 512 \
+  --sed-decoder-dropout 0.1
+```
+
+The decoder projects the previous frame's multi-label class vector into its
+hidden space and adds a sinusoidal position encoding. Each decoder block has
+causal self-attention over label history, cross-attention to valid encoder
+frames, and a feedforward network. Cross-attention can use the full recording.
+The encoder's distance bias continues to apply to encoder attention.
+
+Strong-label training uses shifted ground-truth labels and computes all
+decoder frames in parallel. Validation, inference, and weak-label agreement
+use free-running decoding with previous predicted sigmoid probabilities.
+Both modes start with an all-zero previous-label vector. Free-running
+decoding caches self-attention keys/values and precomputes the encoder
+keys/values. It still advances one frame at a time.
+
+All three strong-label pair losses work with this decoder. Their attention
+weights continue to come from the encoder's original pair logits. Strong-label
+validation frame BCE continues to select the best checkpoint in SED-only mode.
+The `--sed-hidden-units` setting applies to the GRU autoregressive head.
