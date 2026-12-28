@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import sys
+import warnings
 import zipfile
 from pathlib import Path
 
@@ -121,8 +122,13 @@ def waveform_features(audio, source='generated soundscape'):
     if not len(audio) or not np.isfinite(audio).all():
         raise ValueError(f'Empty or nonfinite audio: {source}')
     audio = audio - audio.mean()
-    mel = librosa.feature.melspectrogram(y=audio, sr=16000, n_fft=2048, hop_length=384,
-                                       n_mels=128, power=2, center=True, pad_mode='constant')
+    # Centered zero-padding already supports clips shorter than one window.
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            'ignore', message=r'^n_fft=2048 is too large for input signal of length=\d+$',
+            category=UserWarning, module=r'^librosa\.core\.spectrum$')
+        mel = librosa.feature.melspectrogram(y=audio, sr=16000, n_fft=2048, hop_length=384,
+                                           n_mels=128, power=2, center=True, pad_mode='constant')
     features = librosa.power_to_db(mel, ref=1.0, top_db=None).T.astype(np.float32)
     if not np.isfinite(features).all():
         raise ValueError(f'Nonfinite features: {source}')
