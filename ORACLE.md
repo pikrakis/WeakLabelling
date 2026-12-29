@@ -82,3 +82,31 @@ checkpoint is loaded with frozen weights.
 - `event_oracle/model.py` provides the frozen oracle interface.
 - `train_oracle.py` provides preparation and training arguments.
 - `event_oracle/training.py` trains and validates the independent binary model.
+
+## Inspect false positives and false negatives
+
+```bash
+.venv-clip/bin/python inspect_oracle_errors.py \
+  --oracle-dir outputs/isolated-oracle-dog-ova-001 \
+  --split validation \
+  --batch-size 10
+```
+
+This evaluates the saved best checkpoint. The target class and threshold default
+to the saved run settings. Use `--threshold` to override the threshold, or
+`--split train` for training errors. Older multi-output runs require
+`--target-class Dog`. Features are cached; training normalization is reused.
+Missing sources cause an error instead of silently changing the evaluation set.
+
+Results go to `<oracle-dir>/inspection/<split>/` or `--output-dir`:
+
+- `false_positives.tsv`: negative clips predicted as Dog, highest scores first.
+- `false_negatives.tsv`: Dog clips missed, lowest scores first.
+- `false_positives.txt` and `false_negatives.txt`: original absolute audio paths,
+  one per line, in the same order as the corresponding TSV.
+- `predictions.tsv`: all predictions with TP/FP/FN/TN outcomes.
+- `summary.json`: counts, precision, recall, F1, threshold and checkpoint.
+
+TSVs include original and prepared filenames, source paths/groups, binary labels,
+predictions and probabilities. Errors are relative to the soundbank labels.
+Repeated inspections in the same output directory replace the previous reports.
