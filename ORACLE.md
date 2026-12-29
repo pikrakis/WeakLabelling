@@ -48,8 +48,9 @@ The modular binary training loop is in `event_oracle/training.py`. It uses
 binary cross entropy and shuffled batches. `--class-weighting balanced` gives
 positive and negative examples inverse-frequency weights computed on training
 data. Checkpoint selection uses unweighted validation BCE. Each target run
-requires its own output directory. Resume is not currently supported by this
-entry point; existing multi-output checkpoints remain loadable for inference.
+requires its own output directory. Exact epoch-boundary resume is supported
+for checkpoints written by the current trainer; existing multi-output
+checkpoints remain loadable for inference.
 
 ## Query
 
@@ -179,3 +180,45 @@ uses continuous scores rather than only thresholded decisions.
 This adapts the oracle to full recordings. It does not establish that the oracle
 is reliable on every short removed block or concatenated remainder; those remain
 different inputs from the complete recordings used for validation.
+
+## Resume the same training run
+
+```bash
+CUDA_VISIBLE_DEVICES=0 .venv-clip/bin/python train_oracle.py \
+  --resume outputs/oracle-dog-real-finetuned-001 \
+  --epochs 150
+```
+
+`--epochs` is the total target, not the number of additional epochs. If 37 epochs
+have completed, the next epoch is 38. Omitting it uses the saved target. The run
+root or its `model/` subdirectory may be passed to `--resume`.
+
+Every completed epoch writes an atomic `model/last.keras` containing the latest
+model, Adam's iterations and moment estimates, random states (including dropout),
+completed epoch count, best validation BCE, early-stopping counter and history.
+Best model/metrics artifacts are embedded too, so resume recovers the committed
+epoch if an interruption left partially updated reporting files. Resume starts
+from this latest checkpoint, not `best.keras`. An interruption in the middle of
+an epoch replays that epoch; mid-batch recovery is not implemented.
+
+The saved split, normalization, class weights and model settings are reused.
+No source rescan or new split is performed. History continues in the same output
+directory. Only `--epochs`, `--patience`, `--feature-cache-dir` and
+`--validation-batch-size` may be overridden on resume. The optimizer learning
+rate is restored from its checkpoint. Inference still loads `best.keras`.
+
+The early-stopping counter is preserved. If the run had already stopped because
+it reached patience, a larger `--patience` is required to continue; the counter
+is never silently reset. For example:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 .venv-clip/bin/python train_oracle.py \
+  --resume outputs/oracle-dog-real-finetuned-001 \
+  --epochs 150 \
+  --patience 20
+```
+
+Earlier versions of the separate oracle trainer saved only `best.keras`, without
+Adam state or a latest-epoch checkpoint. Those runs cannot be resumed exactly:
+their missing state cannot be reconstructed. The script reports this explicitly.
+`--initialize-from` remains a separate fresh-optimizer fine-tuning operation.

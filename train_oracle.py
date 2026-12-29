@@ -3,6 +3,7 @@ import argparse
 import json
 import math
 from pathlib import Path
+import sys
 
 from event_oracle.data import prepare_dataset, prepare_recording_dataset
 from event_detector.hparams import labels as LABELS
@@ -18,8 +19,9 @@ def main():
     parser.add_argument('--validation-metadata', type=Path)
     parser.add_argument('--initialize-from', type=Path,
                         help='Fine-tune an existing binary oracle; preserves its architecture and normalization')
-    parser.add_argument('--output-dir', type=Path, required=True)
-    parser.add_argument('--target-class', choices=LABELS, required=True,
+    parser.add_argument('--resume', type=Path, help='Resume a run from its last completed epoch, including optimizer state')
+    parser.add_argument('--output-dir', type=Path)
+    parser.add_argument('--target-class', choices=LABELS,
                         help='Train one independent binary oracle: this class versus all others')
     parser.add_argument('--prepare-only', action='store_true')
     parser.add_argument('--validation-fraction', type=float, default=.2)
@@ -39,6 +41,40 @@ def main():
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--feature-cache-dir', type=Path)
     args = parser.parse_args()
+    supplied = {token.split('=', 1)[0] for token in sys.argv[1:] if token.startswith('--')}
+    if args.resume:
+        allowed = {'--resume', '--epochs', '--patience', '--feature-cache-dir', '--validation-batch-size'}
+        if supplied - allowed:
+            parser.error('With --resume, only --epochs, --patience, --feature-cache-dir and '
+                         '--validation-batch-size may be overridden; all other settings come from the saved run')
+        run = args.resume.resolve()
+        if run.name == 'model' and (run.parent / 'oracle.json').is_file():
+            run = run.parent
+        if not (run / 'model/last.keras').is_file():
+            parser.error('No model/last.keras resume checkpoint in this run. Earlier oracle trainers '
+                         'did not save optimizer state; best.keras alone cannot provide exact resume.')
+        try:
+            saved = json.loads((run / 'model/config.json').read_text())
+            if saved.get('objective') != 'binary_one_vs_all' or saved.get('labels') != [saved.get('target_class')]:
+                raise ValueError('Resume requires a binary one-vs-all oracle run')
+            path_fields = {'soundbank', 'audio_dir', 'metadata', 'validation_audio_dir',
+                           'validation_metadata', 'initialize_from', 'feature_cache_dir'}
+            for name, value in saved.items():
+                if (hasattr(args, name) and name not in {'resume', 'output_dir'}
+                        and '--'+name.replace('_', '-') not in supplied):
+                    setattr(args, name, Path(value) if name in path_fields and value is not None else value)
+            args.output_dir = args.resume = run
+            split = json.loads((run / 'data/split_manifest.json').read_text())
+            if split['labels'] != [args.target_class]:
+                raise ValueError('Saved data and model target classes differ')
+            missing = [r['path'] for name in ('train', 'validation') for r in split[name]
+                       if not Path(r['path']).is_file()]
+            if missing:
+                raise ValueError(f'{len(missing)} saved audio files are missing; first: {missing[0]}')
+        except (ValueError, KeyError, OSError) as error:
+            parser.error(str(error))
+    elif args.output_dir is None or args.target_class is None:
+        parser.error('--output-dir and --target-class are required for a new run')
     if min(args.batch_size, args.validation_batch_size, args.epochs, args.patience) < 1:
         parser.error('Batch sizes, epochs and patience must be positive')
     if not math.isfinite(args.learning_rate) or args.learning_rate <= 0 or not 0 <= args.threshold <= 1:
@@ -51,7 +87,7 @@ def main():
         parser.error('Provide --soundbank or the full-recording training and validation paths')
     args.output_dir = args.output_dir.resolve()
     try:
-        if args.initialize_from:
+        if args.initialize_from and not args.resume:
             args.initialize_from = args.initialize_from.resolve()
             definition = json.loads((args.initialize_from / 'oracle.json').read_text())
             if definition['labels'] != [args.target_class]:
@@ -60,7 +96,9 @@ def main():
             for name in ('encoder', 'dimension', 'layers', 'heads', 'feedforward', 'dropout'):
                 setattr(args, name, initial_config[name])
             print(f'Fine-tuning {args.initialize_from}; architecture and normalization are preserved.', flush=True)
-        if args.audio_dir:
+        if args.resume:
+            pass  # Reuse the saved split; never rescan or repartition on resume.
+        elif args.audio_dir:
             split = prepare_recording_dataset(args.audio_dir, args.metadata, args.validation_audio_dir,
                 args.validation_metadata, args.output_dir, args.target_class, args.soundbank, args.seed)
         else:
