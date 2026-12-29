@@ -1,21 +1,25 @@
 # Oracle-guided deletion agent
 
-This implements the sequential deletion game for one target class. It trains an
-agent using recording-level weak labels and a frozen, independently trained
-one-vs-all oracle. The oracle is also required at inference. The implementation
-is separate from the clip/SED training scripts.
+This implements a shared, class-conditioned sequential deletion policy. Each
+episode is a recording-class pair: the policy receives the target class and
+learns edits using that class's weak label and frozen oracle score. A multi-label
+oracle supplies independent class logits, converted to sigmoid probabilities.
+The same policy learns across all selected classes; it does not combine class
+rewards into a joint deletion trajectory. The oracle is required at inference.
+The implementation is separate from the clip/SED training scripts.
 
 ## Game and reward
 
-Let the original log-mel sequence have T frames. At decision k, the policy sees
+For a selected target class c, let the original log-mel sequence have T frames. At decision k, the policy sees
 the current sequence, its frame positions in the original sequence, oracle
-scores and its recurrent memory. It either stops or selects a start and an
+scores, a learned target-class embedding and its recurrent memory. It either stops or selects a start and an
 inclusive endpoint. The length is learned through the endpoint distribution;
 it is not fixed. After deletion the left and right pieces are concatenated.
 Later blocks may cross the joins introduced by earlier deletions. The trace
 preserves original frame indices, including disconnected original ranges.
 
-The oracle scores the removed block (q_k) and remaining sequence (p_k):
+For target class c, the oracle scores the removed block (q_k) and remaining
+sequence (p_k). Other class outputs do not enter this episode's reward:
 
 ```text
 E_0 = 0
@@ -43,7 +47,8 @@ not know whether a high-scoring removed block genuinely contains the event.
 
 A frame projection and bidirectional GRU encode the current, variable-length
 sequence and original positions. A separate GRU cell maintains memory between
-decisions. Its inputs include pooled audio features and eleven summaries:
+decisions. A learned embedding identifies the target class and conditions the
+stop, start, endpoint and critic heads through this recurrent context. Its inputs include pooled audio features and eleven summaries:
 initial score, remaining score, accumulated evidence, combined score, remaining
 fraction, deleted fraction, used budget fraction, previous block score, previous
 start and endpoint relative to the preceding sequence, and previous removed
@@ -75,7 +80,7 @@ the objective. Critic parameters are learned together with the actor. Gradients
 through the sampled actions or oracle are not required.
 
 The sampled trajectory is replayed under one gradient tape, retaining gradients
-through recurrent memory. One optimizer update follows each complete episode.
+through recurrent memory. One optimizer update follows each complete recording-class episode.
 There is no dropout between sampling and replay. The oracle is frozen and all
 its outputs enter the agent as fixed numbers. Raw features are cached and
 normalized using the oracle's saved training statistics. Initial oracle scores
@@ -83,20 +88,30 @@ are cached in memory across epochs because the oracle never changes.
 
 ## Training
 
-Run from `SED_with_MultiTaskVAE`. The target class is inferred from the binary
-oracle. Positive recordings contain that class in the metadata; every other
-recording is negative. Training visits shuffled clips without class balancing.
+Run from `SED_with_MultiTaskVAE`. By default all labels exposed by the oracle
+are used; `--classes Dog Speech` selects a subset. The oracle directory can
+contain `oracle.json`, or it can be a standard clip-classifier run with
+`best.keras`, `config.json` and `normalization.npz`. The model must have one
+(batch, classes) clip-logits output, not frame logits or multiple task outputs.
+A binary oracle remains supported as a one-class special case.
+
+Positive recording-class pairs contain the target class in the metadata; all
+other pairs are negative. With N recordings and C selected classes, training
+shuffles all N*C pairs. Every class receives one episode on every recording,
+including its absent examples. This balances class identities, not the counts
+of positive versus negative labels. Audio recordings themselves are not multiplied.
 Missing audio counts are printed and saved, and overlap between training and
 validation is rejected.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 .venv-clip/bin/python train_deletion_agent.py \
-  --oracle-dir outputs/isolated-oracle-dog-ova-001 \
+  --oracle-dir outputs/multilabel-oracle-001 \
   --audio-dir ../data/desed_2022_full/audio/train/weak \
   --metadata ../data/desed_2022_full/metadata/train/weak.tsv \
   --validation-audio-dir ../data/desed_2022_full/audio/validation \
   --validation-metadata ../data/desed_2022_full/metadata/validation/validation.tsv \
   --hidden-units 64 \
+  --class-embedding-units 16 \
   --max-steps 8 \
   --min-block-frames 1 \
   --max-block-frames 0 \
@@ -114,23 +129,28 @@ CUDA_VISIBLE_DEVICES=0 .venv-clip/bin/python train_deletion_agent.py \
   --threshold 0.5 \
   --stop-threshold 0.5 \
   --seed 42 \
-  --output-dir outputs/deletion-agent-dog-001
+  --output-dir outputs/deletion-agent-all-classes-001
 ```
 
 `--max-block-frames 0` imposes no extra maximum beyond preserving the remainder.
 The minimum and maximum lengths constrain the learned choices; they do not set
 a fixed block length. Frame bounds refer to log-mel frames, not waveform samples.
 
-`--episodes-per-epoch 0` (default) visits all training clips once per epoch;
-a positive value limits each epoch to that many shuffled clips at most.
+`--episodes-per-epoch 0` (default) visits all recording-class pairs once per
+epoch; a positive value caps the number of shuffled pairs, not recordings.
 `--validation-limit 0` uses the full validation set; a positive limit selects a
-fixed seeded subset, recorded in the saved manifest. These limits are optional.
+fixed seeded subset of recordings, recorded in the saved manifest. All selected
+classes are evaluated for each of those recordings. These limits are optional.
 
-Validation runs the deterministic inference procedure and selects the checkpoint
-with the highest mean discounted return (equal to ordinary return at gamma=1).
+Validation runs the deterministic inference procedure over all validation
+recording-class pairs. The checkpoint with the highest mean discounted return
+across those pairs is selected (ordinary mean reward at gamma=1). Every class
+has the same number of validation episodes, so this also equals the mean of
+the per-class mean rewards.
 Validation labels are used only for evaluation. Initial and final BCE, precision,
-recall, F1 and confusion counts are saved so edited performance can be compared
-with the untouched oracle. Logs show per-epoch actor, weighted critic and entropy
+recall, F1 and confusion counts are saved globally and per class. Micro-F1 pools
+all recording-class decisions; macro-F1 averages the per-class F1 values. Logs
+include per-class reward, F1 and FP/FN counts. Logs show per-epoch actor, weighted critic and entropy
 contributions, mean return, deletion counts and elapsed time. Progress is printed
 on separate lines during training and validation.
 
@@ -143,30 +163,41 @@ Outputs:
 - `best_validation.json`: best epoch, metrics and per-recording deletion traces.
 
 Each run requires an empty/new output directory. Resume is not implemented.
-Training processes episodes sequentially; oracle queries occur after every
+Training processes recording-class episodes sequentially; oracle queries occur after every
 sampled deletion. This first implementation does not batch multiple episodes.
 
 ## Inference
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 .venv-clip/bin/python predict_deletion_agent.py \
-  --agent-dir outputs/deletion-agent-dog-001 \
+  --agent-dir outputs/deletion-agent-all-classes-001 \
   --audio /path/to/recording.wav \
-  --output outputs/deletion-agent-dog-001/prediction.json
+  --output outputs/deletion-agent-all-classes-001/prediction.json
 ```
 
-Multiple paths may follow `--audio`. No labels are accepted or used. The policy
+Multiple paths may follow `--audio`. No labels are accepted or used. By default
+each recording is processed independently for every class learned by the agent.
+`--classes Dog Speech` restricts inference to selected learned classes. Each
+class starts from the original recording with fresh evidence and recurrent
+memory, and can choose a different sequence of deletions. The final score vector
+therefore comes from separate class-specific trajectories, not a single edited
+recording shared across classes. The policy
 stops when its stop probability reaches the saved stop threshold; otherwise it
 chooses the highest-probability start, then the highest-probability conditional
 endpoint. This factorwise greedy procedure is not a global joint-MAP search.
 The game also stops on budget exhaustion or when no valid deletion remains.
 The final class decision compares P_K with the separate classification threshold.
-The critic is not used to select inference actions.
+The critic is not used to select inference actions. Single-class policies retain
+their original architecture; existing version-one binary-agent checkpoints can
+still be loaded. A new multi-class policy has an additional learned embedding
+and must be trained as a new run.
 
-The oracle is queried on the original sequence and on each removed block and
-remainder: 1+2K sequence evaluations for K deletions. The JSON contains initial
-and final scores, the final binary decision, removed original frame intervals
-and oracle responses. Rewards are null because ground truth is unavailable.
+The original recording's complete oracle score vector is computed once and
+cached across its class episodes. Removed-block and remainder scores are queried
+after each class-specific deletion. With K_c deletions for class c, inference
+uses 1 + 2*sum_c K_c oracle sequence evaluations per recording. The JSON contains one result per recording-class pair, with the target class,
+initial and final scores, the final binary decision, removed original frame
+intervals and oracle responses. Rewards are null because ground truth is unavailable.
 Ranges are half-open `[start, end)` in original feature-frame indices; they are
 not exact event timestamps. `--oracle-dir` can relocate the same frozen oracle
 after moving files; threshold flags can override the saved inference settings.

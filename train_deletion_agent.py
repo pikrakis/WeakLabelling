@@ -28,6 +28,9 @@ def main():
     parser.add_argument('--feature-cache-dir', type=Path,
                         default=Path(__file__).resolve().parent / 'feature_cache')
     parser.add_argument('--hidden-units', type=int, default=64)
+    parser.add_argument('--classes', nargs='+', choices=LABELS,
+                        help='Target classes to train (default: all labels exposed by the oracle)')
+    parser.add_argument('--class-embedding-units', type=int, default=16)
     parser.add_argument('--max-steps', type=int, default=8)
     parser.add_argument('--min-block-frames', type=int, default=1)
     parser.add_argument('--max-block-frames', type=int, default=0)
@@ -43,7 +46,7 @@ def main():
     parser.add_argument('--epochs', type=int, default=100)
     parser.add_argument('--patience', type=int, default=10)
     parser.add_argument('--episodes-per-epoch', type=int, default=0,
-                        help='Zero uses every training clip; otherwise use this many shuffled clips at most')
+                        help='Zero uses every recording-class pair; otherwise cap the number of shuffled pairs')
     parser.add_argument('--validation-limit', type=int, default=0,
                         help='Zero uses all validation clips; positive values select a fixed seeded subset')
     parser.add_argument('--threshold', type=float, default=.5, help='Final class-decision threshold')
@@ -56,6 +59,8 @@ def main():
                                  args.reward_epsilon)
         if args.hidden_units < 4 or args.hidden_units % 2:
             raise ValueError('Hidden units must be an even integer >= 4')
+        if args.class_embedding_units < 1:
+            raise ValueError('Class embedding size must be positive')
         if min(args.epochs, args.patience) < 1 or min(args.episodes_per_epoch, args.validation_limit) < 0:
             raise ValueError('Epochs/patience must be positive; episode limits must be nonnegative')
         if not 0 < args.gamma <= 1:
@@ -69,10 +74,11 @@ def main():
         if args.output_dir.exists() and any(args.output_dir.iterdir()):
             raise ValueError('Output directory must be new or empty')
         oracle = EventOracle(args.oracle_dir)
-        if len(oracle.labels) != 1:
-            raise ValueError('Supply an independent one-vs-all oracle with exactly one output')
-        target = oracle.labels[0]
-        index = LABELS.index(target)
+        classes = list(oracle.labels if args.classes is None else args.classes)
+        if not classes or len(set(classes)) != len(classes):
+            raise ValueError('Select a nonempty list of distinct classes')
+        if any(label not in oracle.labels or label not in LABELS for label in classes):
+            raise ValueError('Selected classes must be project labels exposed by the oracle')
         train, missing_train = read_manifest(args.metadata, args.audio_dir)
         validation, missing_validation = read_manifest(args.validation_metadata, args.validation_audio_dir)
         if not train or not validation:
@@ -82,7 +88,7 @@ def main():
         if overlap or overlap_paths:
             raise ValueError('Training/validation overlap detected; provide disjoint recordings')
         for record in train+validation:
-            record['weak_label'] = int(record['target'][index])
+            record['weak_labels'] = {label: int(record['target'][LABELS.index(label)]) for label in classes}
     except (ValueError, OSError) as error:
         parser.error(str(error))
     tf.keras.utils.set_random_seed(args.seed)
@@ -92,31 +98,38 @@ def main():
         validation = [validation[i] for i in selection]
     args.output_dir.mkdir(parents=True, exist_ok=True)
     config = {k: str(v.resolve()) if isinstance(v, Path) else v for k, v in vars(args).items()}
-    config.update(target_class=target, game=asdict(game_config), features=FEATURE_CONFIG,
+    config.update(target_class=classes[0] if len(classes) == 1 else None,
+                  classes=classes, oracle_labels=list(oracle.labels),
+                  game=asdict(game_config), features=FEATURE_CONFIG,
                   checkpoint_selection='highest_greedy_validation_discounted_return',
-                  algorithm='recurrent_actor_critic_monte_carlo', version=1)
+                  algorithm='class_conditioned_recurrent_actor_critic_monte_carlo', version=2)
     (args.output_dir / 'config.json').write_text(json.dumps(config, indent=2))
     (args.output_dir / 'data_manifest.json').write_text(json.dumps(dict(
         train=train, validation=validation, missing_train=missing_train,
         missing_validation=missing_validation), indent=2))
-    policy = DeletionPolicy(args.hidden_units).initialize()
+    policy = DeletionPolicy(args.hidden_units, len(classes), args.class_embedding_units).initialize()
     optimizer = tf.keras.optimizers.Adam(args.learning_rate)
     optimizer.build(policy.trainable_variables)
     scores, history, best, stale = {}, [], -float('inf'), 0
-    print(f'Deletion agent for {target}: {len(train)} training / {len(validation)} validation clips; '
+    print(f'Shared deletion agent for {classes}: {len(train)} training / {len(validation)} validation clips; '
           f'missing audio excluded: {len(missing_train)} train / {len(missing_validation)} validation', flush=True)
-    print('Oracle frozen. One episode per clip; one optimizer update per episode. '
+    print(f'Oracle frozen. {len(train)*len(classes)} training / '
+          f'{len(validation)*len(classes)} validation recording-class pairs. '
+          'One optimizer update per episode. '
           'Checkpoint selection: greedy validation return.', flush=True)
     for epoch in range(1, args.epochs+1):
         started = last_log = time.monotonic()
-        selected = rng.permutation(len(train))
+        selected = rng.permutation(len(train)*len(classes))
         if args.episodes_per_epoch:
             selected = selected[:args.episodes_per_epoch]
         results, losses = [], []
         print(f'Epoch {epoch}/{args.epochs} — training ({len(selected)} episodes)', flush=True)
-        for episode, i in enumerate(selected, 1):
+        for episode, pair in enumerate(selected, 1):
+            i, class_index = divmod(int(pair), len(classes))
+            target = classes[class_index]
             record = train[i]
-            game = make_game(record, oracle, target, game_config, args.feature_cache_dir, scores)
+            game = make_game(record, oracle, target, game_config, args.feature_cache_dir, scores,
+                             class_index=class_index)
             decisions = rollout(game, policy, oracle.mean, oracle.std, rng=rng)
             losses.append(update_episode(policy, optimizer, decisions, oracle.mean, oracle.std,
                 game_config, args.gamma, args.value_weight, args.entropy_weight, args.gradient_clip))
@@ -132,8 +145,8 @@ def main():
               f'actor loss {loss_metrics["actor_loss"]:.6f}; '
               f'weighted critic {args.value_weight*loss_metrics["critic_loss"]:.6f}; '
               f'entropy contribution {-args.entropy_weight*loss_metrics["entropy"]:.6f}', flush=True)
-        print(f'Epoch {epoch}/{args.epochs} — validation ({len(validation)} episodes)', flush=True)
-        metrics, predictions = evaluate(validation, oracle, target, game_config, policy,
+        print(f'Epoch {epoch}/{args.epochs} — validation ({len(validation)*len(classes)} episodes)', flush=True)
+        metrics, predictions = evaluate(validation, oracle, classes, game_config, policy,
             args.feature_cache_dir, scores, args.threshold, args.stop_threshold, args.gamma)
         improved = metrics['discounted_return'] > best
         if improved:
@@ -149,9 +162,15 @@ def main():
         (args.output_dir / 'history.json').write_text(json.dumps(history, indent=2))
         print(f'  Return={metrics["episode_return"]:.6f}; '
               f'BCE {metrics["initial_bce"]:.6f} -> {metrics["final_bce"]:.6f}; '
-              f'F1 {metrics["initial_f1"]:.4f} -> {metrics["final_f1"]:.4f}; '
+              f'micro-F1 {metrics["initial_f1"]:.4f} -> {metrics["final_f1"]:.4f}; '
+              f'macro-F1 {metrics["initial_macro_f1"]:.4f} -> {metrics["final_macro_f1"]:.4f}; '
               f'deletions/clip={metrics["deletions"]:.2f}; '
               f'elapsed={row["elapsed_seconds"]:.1f}s'+(' [NEW BEST]' if improved else ''), flush=True)
+        for label in classes:
+            values = metrics['per_class'][label]
+            print(f'    {label}: return={values["episode_return"]:.6f}; '
+                  f'F1 {values["initial_f1"]:.4f} -> {values["final_f1"]:.4f}; '
+                  f'FP={values["final_fp"]}; FN={values["final_fn"]}', flush=True)
         if stale >= args.patience:
             print('Early stopping.', flush=True)
             break

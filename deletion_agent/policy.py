@@ -6,11 +6,18 @@ from .environment import start_mask, end_mask
 
 
 class DeletionPolicy(tf.keras.Model):
-    def __init__(self, hidden_units=64):
+    def __init__(self, hidden_units=64, num_classes=1, class_embedding_units=16):
         super().__init__(name='deletion_policy')
         if hidden_units < 4 or hidden_units % 2:
             raise ValueError('Policy hidden units must be an even integer >= 4')
         self.hidden_units = hidden_units
+        if num_classes < 1 or class_embedding_units < 1:
+            raise ValueError('Class count and class embedding size must be positive')
+        self.num_classes = num_classes
+        self.class_embedding_units = class_embedding_units
+        # A single-class model keeps the original architecture and checkpoint layout.
+        self.class_embedding = (tf.keras.layers.Embedding(num_classes, class_embedding_units)
+                                if num_classes > 1 else None)
         self.projection = tf.keras.layers.Dense(hidden_units, activation='tanh')
         self.encoder = tf.keras.layers.Bidirectional(
             tf.keras.layers.GRU(hidden_units//2, return_sequences=True))
@@ -27,7 +34,9 @@ class DeletionPolicy(tf.keras.Model):
         h = self.hidden_units
         self.projection.build((1, None, 129))
         self.encoder.build((1, None, h))
-        self.history.build((1, h+11))
+        if self.class_embedding is not None:
+            self.class_embedding.build(())
+        self.history.build((1, h+11+(self.class_embedding_units if self.class_embedding is not None else 0)))
         for layer in (self.stop_head, self.value_head, self.start_features,
                       self.start_context, self.start_head, self.end_head):
             layer.build((None, h))
@@ -39,7 +48,10 @@ class DeletionPolicy(tf.keras.Model):
                                                ('features', 'positions', 'summary', 'memory'))
         x = tf.concat([features, positions[:, None]], axis=-1)[None]
         encoded = self.encoder(self.projection(x), training=training)[0]
-        global_input = tf.concat([tf.reduce_mean(encoded, axis=0), summary], axis=0)[None]
+        context_inputs = [tf.reduce_mean(encoded, axis=0), summary]
+        if self.class_embedding is not None:
+            context_inputs.append(self.class_embedding(inputs['class_index']))
+        global_input = tf.concat(context_inputs, axis=0)[None]
         context, _ = self.history(global_input, [memory[None]], training=training)
         context = context[0]
         start_logits = self.start_head(tf.tanh(
@@ -58,7 +70,7 @@ class DeletionPolicy(tf.keras.Model):
 
     def initialize(self):
         inputs = dict(features=tf.zeros((2, 128)), positions=tf.zeros(2),
-                      summary=tf.zeros(11), memory=tf.zeros(self.hidden_units))
+                      summary=tf.zeros(11), memory=tf.zeros(self.hidden_units), class_index=tf.constant(0))
         output = self(inputs)
         self.endpoint_logits(output, 0)
         return self
@@ -67,7 +79,8 @@ class DeletionPolicy(tf.keras.Model):
 def policy_inputs(observation, mean, std, memory):
     return dict(features=tf.convert_to_tensor((observation['features']-mean)/std, tf.float32),
                 positions=tf.convert_to_tensor(observation['positions'], tf.float32),
-                summary=tf.convert_to_tensor(observation['summary'], tf.float32), memory=memory)
+                summary=tf.convert_to_tensor(observation['summary'], tf.float32), memory=memory,
+                class_index=tf.convert_to_tensor(observation.get('class_index', 0), tf.int32))
 
 
 def categorical_terms(logits, mask, choice):

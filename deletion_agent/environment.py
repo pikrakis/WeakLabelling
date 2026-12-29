@@ -55,7 +55,7 @@ def original_ranges(indices):
 
 
 class DeletionGame:
-    def __init__(self, features, oracle, target_class, config, label=None, initial_score=None):
+    def __init__(self, features, oracle, target_class, config, label=None, initial_score=None, class_index=0):
         self.features = np.asarray(features, dtype=np.float32)
         if (self.features.ndim != 2 or self.features.shape[1] != 128 or
                 not len(self.features) or not np.isfinite(self.features).all()):
@@ -63,6 +63,9 @@ class DeletionGame:
         if label is not None and label not in (0, 1):
             raise ValueError('Weak label must be binary, or None at inference')
         self.oracle, self.target_class, self.config, self.label = oracle, target_class, config, label
+        self.class_index = int(class_index)
+        if self.class_index < 0:
+            raise ValueError('Class index must be nonnegative')
         self.original_length = len(self.features)
         self.indices = np.arange(self.original_length)
         self.initial_probability = self._score([self.features])[0] if initial_score is None else float(initial_score)
@@ -91,7 +94,7 @@ class DeletionGame:
             self.previous_start, self.previous_end, self.previous_length,
         ], dtype=np.float32)
         return dict(features=self.features, positions=self.indices.astype(np.float32)/self.original_length,
-                    summary=summary)
+                    summary=summary, class_index=self.class_index)
 
     @property
     def can_delete(self):

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import numpy as np
 from deletion_agent.environment import (DeletionGame, GameConfig, start_mask, end_mask,
                                         original_ranges, log_score)
@@ -74,6 +75,50 @@ class GameTests(unittest.TestCase):
 
 
 class PolicyTests(unittest.TestCase):
+    def test_class_conditioning_and_vector_cache(self):
+        import tensorflow as tf
+        from deletion_agent.policy import DeletionPolicy, policy_inputs
+        from deletion_agent.experiment import make_game
+        from deletion_agent.learning import rollout, update_episode
+
+        class VectorOracle:
+            labels = ['Speech', 'Dog']
+            calls = 0
+
+            def predict_features(self, features):
+                self.calls += 1
+                return np.asarray([[.2, .9]])
+
+        oracle = VectorOracle()
+        record = dict(path='/fake/recording.wav', weak_labels={'Dog': 1, 'Speech': 0})
+        cache = {}
+        features = np.zeros((8, 128), dtype='float32')
+        with patch('deletion_agent.experiment.extract_features', return_value=features):
+            speech = make_game(record, oracle, 'Speech', GameConfig(), '.', cache, class_index=0)
+            dog = make_game(record, oracle, 'Dog', GameConfig(), '.', cache, class_index=1)
+        self.assertEqual(oracle.calls, 1)
+        self.assertAlmostEqual(speech.initial_probability, .2)
+        self.assertAlmostEqual(dog.initial_probability, .9)
+        self.assertEqual((speech.label, dog.label), (0, 1))
+        self.assertEqual(dog.observe()['class_index'], 1)
+        self.assertNotIn('weak_labels', dog.observe())
+        tf.keras.utils.set_random_seed(17)
+        policy = DeletionPolicy(8, num_classes=2, class_embedding_units=4).initialize()
+        mean, std = np.zeros(128, dtype='float32'), np.ones(128, dtype='float32')
+        observation = dog.observe()
+        a = policy(policy_inputs(observation, mean, std, tf.zeros(8)))
+        b = policy(policy_inputs(dict(observation, class_index=0), mean, std, tf.zeros(8)))
+        self.assertFalse(np.array_equal(a['memory'].numpy(), b['memory'].numpy()))
+        policy.stop_head.bias.assign([20.])
+        optimizer = tf.keras.optimizers.Adam(.001)
+        optimizer.build(policy.trainable_variables)
+        before = policy.class_embedding.embeddings.numpy().copy()
+        decisions = rollout(dog, policy, mean, std)
+        update_episode(policy, optimizer, decisions, mean, std, dog.config)
+        after = policy.class_embedding.embeddings.numpy()
+        self.assertTrue(np.any(after[1] != before[1]))
+        np.testing.assert_array_equal(after[0], before[0])
+
     def test_policy_gradient_and_weights(self):
         import tensorflow as tf
         from deletion_agent.policy import DeletionPolicy, policy_inputs
@@ -113,6 +158,12 @@ class PolicyTests(unittest.TestCase):
 
 class CommandTests(unittest.TestCase):
     def test_training_and_unlabeled_inference(self):
+        self._exercise(['Dog'])
+
+    def test_shared_multilabel_training_and_inference(self):
+        self._exercise(['Speech', 'Dog'], direct_oracle=True)
+
+    def _exercise(self, labels, direct_oracle=False):
         import soundfile as sf
         from clip_classifier.data import FEATURE_CONFIG
         from clip_classifier.model import build_models
@@ -122,11 +173,11 @@ class CommandTests(unittest.TestCase):
             oracle = root/'oracle'
             (oracle/'model').mkdir(parents=True)
             (oracle/'oracle.json').write_text(json.dumps(dict(model_dir='model',
-                                                            labels=['Dog'], target_class='Dog')))
-            (oracle/'model/config.json').write_text(json.dumps(dict(labels=['Dog'], features=FEATURE_CONFIG)))
+                                                            labels=labels, target_class=labels[0] if len(labels) == 1 else None)))
+            (oracle/'model/config.json').write_text(json.dumps(dict(labels=labels, features=FEATURE_CONFIG)))
             np.savez(oracle/'model/normalization.npz', mean=np.zeros(128, dtype='float32'),
                      std=np.ones(128, dtype='float32'))
-            model, _ = build_models(classes=1, encoder='bigru', dimension=8, layers=1, dropout=0.)
+            model, _ = build_models(classes=len(labels), encoder='bigru', dimension=8, layers=1, dropout=0.)
             model.save(oracle/'model/best.keras')
             checksum = hashlib.sha256((oracle/'model/best.keras').read_bytes()).hexdigest()
             for split in ('train', 'validation'):
@@ -138,7 +189,8 @@ class CommandTests(unittest.TestCase):
                         sf.write(root/name, .1*np.sin(np.arange(3200)*(.05+.03*i)), 16000)
                         writer.writerow([name, label])
             run = root/'agent'
-            command = [sys.executable, 'train_deletion_agent.py', '--oracle-dir', str(oracle),
+            oracle_path = oracle/'model' if direct_oracle else oracle
+            command = [sys.executable, 'train_deletion_agent.py', '--oracle-dir', str(oracle_path),
                        '--audio-dir', str(root), '--metadata', str(root/'train.tsv'),
                        '--validation-audio-dir', str(root), '--validation-metadata', str(root/'validation.tsv'),
                        '--output-dir', str(run), '--feature-cache-dir', str(root/'cache'),
@@ -149,14 +201,38 @@ class CommandTests(unittest.TestCase):
             self.assertTrue((run/'best.weights.h5').is_file())
             metrics = json.loads((run/'best_validation.json').read_text())['metrics']
             self.assertTrue(np.isfinite(metrics['discounted_return']))
+            self.assertEqual(metrics['episodes'], 2*len(labels))
+            self.assertEqual(set(metrics['per_class']), set(labels))
+            for label in labels:
+                self.assertEqual(metrics['per_class'][label]['positive_episodes'], 1)
+                self.assertEqual(metrics['per_class'][label]['negative_episodes'], 1)
+            config = json.loads((run/'config.json').read_text())
+            self.assertEqual(config['classes'], labels)
+            history = json.loads((run/'history.json').read_text())
+            self.assertEqual(history[0]['train']['episodes'], 2*len(labels))
+            # Version-one single-class agents keep their original checkpoint layout.
+            if len(labels) == 1:
+                config.pop('classes')
+                config.pop('oracle_labels')
+                config['version'] = 1
+                (run/'config.json').write_text(json.dumps(config))
             command = [sys.executable, 'predict_deletion_agent.py', '--agent-dir', str(run),
                        '--audio', str(root/'validation_0.wav'), '--output', str(root/'prediction.json'),
                        '--feature-cache-dir', str(root/'cache')]
             result = subprocess.run(command, cwd=repository, env=env, capture_output=True, text=True, timeout=90)
             self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
-            prediction = json.loads((root/'prediction.json').read_text())['predictions'][0]
-            self.assertNotIn('true_label', prediction)
-            self.assertTrue(all(step['reward'] is None for step in prediction['trace']))
+            predictions = json.loads((root/'prediction.json').read_text())['predictions']
+            self.assertEqual([r['target_class'] for r in predictions], labels)
+            for prediction in predictions:
+                self.assertNotIn('true_label', prediction)
+                self.assertTrue(all(step['reward'] is None for step in prediction['trace']))
+            if len(labels) > 1:
+                # Reordering requested classes must retain their learned embedding indices.
+                result = subprocess.run(command+['--classes', 'Dog', 'Speech'], cwd=repository,
+                                        env=env, capture_output=True, text=True, timeout=90)
+                self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+                reordered = json.loads((root/'prediction.json').read_text())['predictions']
+                self.assertEqual(reordered, [predictions[1], predictions[0]])
             self.assertEqual(hashlib.sha256((oracle/'model/best.keras').read_bytes()).hexdigest(), checksum)
 
 

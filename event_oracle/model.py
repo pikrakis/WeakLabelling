@@ -13,8 +13,13 @@ import clip_classifier.model  # Register the saved classifier's custom layers.
 class EventOracle:
     def __init__(self, directory):
         directory = Path(directory).resolve()
-        definition = json.loads((directory / 'oracle.json').read_text())
-        model_dir = directory / definition['model_dir']
+        if (directory / 'oracle.json').is_file():
+            definition = json.loads((directory / 'oracle.json').read_text())
+            model_dir = directory / definition['model_dir']
+        else:
+            # A standard trained clip classifier is also a multi-label oracle.
+            model_dir = directory
+            definition = dict(labels=json.loads((model_dir / 'config.json').read_text())['labels'])
         config = json.loads((model_dir / 'config.json').read_text())
         if config['features'] != FEATURE_CONFIG:
             raise ValueError('Oracle feature configuration differs from this implementation')
@@ -24,6 +29,9 @@ class EventOracle:
             self.mean = statistics['mean'].copy()
             self.std = statistics['std'].copy()
         self.model = tf.keras.models.load_model(model_dir / 'best.keras', compile=False)
+        shape = self.model.output_shape
+        if isinstance(shape, list) or len(shape) != 2 or shape[-1] != len(config['labels']):
+            raise ValueError('Oracle must be a clip classifier with one (batch, classes) logits output')
         self.model.trainable = False
 
     @tf.function(reduce_retracing=True)
