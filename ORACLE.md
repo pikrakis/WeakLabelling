@@ -110,3 +110,72 @@ Results go to `<oracle-dir>/inspection/<split>/` or `--output-dir`:
 TSVs include original and prepared filenames, source paths/groups, binary labels,
 predictions and probabilities. Errors are relative to the soundbank labels.
 Repeated inspections in the same output directory replace the previous reports.
+
+## Train or fine-tune on complete recordings
+
+The oracle can also learn Dog presence in complete recordings containing mixtures.
+This addresses the input-distribution difference between isolated source training
+and the recordings used by the deletion agent. A class-folder soundbank is not
+required in this mode.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 .venv-clip/bin/python train_oracle.py \
+  --target-class Dog \
+  --initialize-from outputs/isolated-oracle-dog-ova-001 \
+  --audio-dir ../data/desed_2022_full/audio/train/weak \
+  --metadata ../data/desed_2022_full/metadata/train/weak.tsv \
+  --validation-audio-dir ../data/desed_2022_full/audio/validation \
+  --validation-metadata ../data/desed_2022_full/metadata/validation/validation.tsv \
+  --class-weighting none \
+  --batch-size 20 \
+  --validation-batch-size 10 \
+  --learning-rate 0.00001 \
+  --epochs 100 \
+  --patience 10 \
+  --threshold 0.5 \
+  --seed 42 \
+  --output-dir outputs/oracle-dog-real-finetuned-001
+```
+
+All four audio/metadata paths are required together. Dog-labelled recordings are
+positive, including recordings with other co-occurring labelled events. Other
+recordings are negative. Strong TSVs are accepted when labels use the project's
+class names; event intervals are reduced to recording-level presence. There is
+no random cropping with inherited weak labels: a crop need not contain the event.
+
+`--initialize-from` loads the existing binary oracle's best weights and preserves
+its architecture and normalization, overriding architecture arguments. Training
+uses a fresh optimizer and a separate output directory; the original oracle is
+unchanged. Omit initialization to train a new binary model from scratch, using
+training-only normalization and the usual architecture arguments.
+
+`--class-weighting none` uses the observed training proportions. Balanced loss
+weighting remains optional, but changes the relative costs of positive and
+negative errors and can shift scores away from the natural class prior. The
+full-recording mode does not imply a guarantee of calibrated probabilities.
+
+If `--soundbank` is also supplied, all its isolated recordings are appended to
+training; validation remains exclusively the explicit recording validation set.
+The internal `--validation-fraction` is used only in soundbank-only mode.
+Soundbank folder labels are still treated as ground truth, so broad categories
+that contain unlabelled Dog sounds can still supply incorrect negatives when
+this optional augmentation is enabled.
+
+The preparation step stores binary targets, original recording labels and source
+information in `data/split_manifest.json`. Training/validation overlap by physical
+path or source group is rejected; real source groups use the existing YouTube ID
+or filename grouping. Missing audio is counted and recorded. Both splits must
+contain positive and negative examples. The existing error-inspection script
+works with these runs without changes.
+
+Before the first update the oracle is evaluated on the recording validation set.
+That baseline is saved in `model/initial_validation.json` and its checkpoint is
+retained in the new run until a lower unweighted validation BCE is obtained.
+`model/best_metrics.json` identifies the selected epoch (zero denotes the
+initial checkpoint). Precision, recall, F1, TP/FP/FN/TN counts and the Brier score
+are saved per epoch. BCE selects the checkpoint because the deletion reward
+uses continuous scores rather than only thresholded decisions.
+
+This adapts the oracle to full recordings. It does not establish that the oracle
+is reliable on every short removed block or concatenated remainder; those remain
+different inputs from the complete recordings used for validation.

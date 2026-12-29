@@ -1,15 +1,23 @@
-"""Prepare a source-disjoint isolated soundbank and train its event oracle."""
+"""Train a binary event oracle on isolated sources or labelled full recordings."""
 import argparse
+import json
+import math
 from pathlib import Path
 
-from event_oracle.data import prepare_dataset
+from event_oracle.data import prepare_dataset, prepare_recording_dataset
 from event_detector.hparams import labels as LABELS
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--soundbank', type=Path, required=True,
-                        help='Foreground root containing one subdirectory per event class')
+    parser.add_argument('--soundbank', type=Path,
+                        help='Class-folder foreground root; optionally augments full-recording training')
+    parser.add_argument('--audio-dir', type=Path, help='Full-recording training audio')
+    parser.add_argument('--metadata', type=Path, help='Weak or strong TSV; strong labels are reduced to clip presence')
+    parser.add_argument('--validation-audio-dir', type=Path)
+    parser.add_argument('--validation-metadata', type=Path)
+    parser.add_argument('--initialize-from', type=Path,
+                        help='Fine-tune an existing binary oracle; preserves its architecture and normalization')
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--target-class', choices=LABELS, required=True,
                         help='Train one independent binary oracle: this class versus all others')
@@ -33,16 +41,39 @@ def main():
     args = parser.parse_args()
     if min(args.batch_size, args.validation_batch_size, args.epochs, args.patience) < 1:
         parser.error('Batch sizes, epochs and patience must be positive')
-    if args.learning_rate <= 0 or not 0 <= args.threshold <= 1:
+    if not math.isfinite(args.learning_rate) or args.learning_rate <= 0 or not 0 <= args.threshold <= 1:
         parser.error('Learning rate must be positive and threshold must lie in [0, 1]')
+    recording_args = (args.audio_dir, args.metadata, args.validation_audio_dir, args.validation_metadata)
+    if any(v is not None for v in recording_args) and not all(v is not None for v in recording_args):
+        parser.error('Full-recording mode requires --audio-dir, --metadata, '
+                     '--validation-audio-dir and --validation-metadata together')
+    if not args.audio_dir and not args.soundbank:
+        parser.error('Provide --soundbank or the full-recording training and validation paths')
     args.output_dir = args.output_dir.resolve()
     try:
-        split = prepare_dataset(args.soundbank, args.output_dir, args.validation_fraction,
-                                args.seed, target_class=args.target_class)
+        if args.initialize_from:
+            args.initialize_from = args.initialize_from.resolve()
+            definition = json.loads((args.initialize_from / 'oracle.json').read_text())
+            if definition['labels'] != [args.target_class]:
+                raise ValueError('Initialization requires a binary oracle for the same target class')
+            initial_config = json.loads((args.initialize_from / definition['model_dir'] / 'config.json').read_text())
+            for name in ('encoder', 'dimension', 'layers', 'heads', 'feedforward', 'dropout'):
+                setattr(args, name, initial_config[name])
+            print(f'Fine-tuning {args.initialize_from}; architecture and normalization are preserved.', flush=True)
+        if args.audio_dir:
+            split = prepare_recording_dataset(args.audio_dir, args.metadata, args.validation_audio_dir,
+                args.validation_metadata, args.output_dir, args.target_class, args.soundbank, args.seed)
+        else:
+            split = prepare_dataset(args.soundbank, args.output_dir, args.validation_fraction,
+                                    args.seed, target_class=args.target_class)
     except (ValueError, OSError) as error:
         parser.error(str(error))
     print(f'Oracle data: {len(split["train"])} training / {len(split["validation"])} validation '
-          f'isolated clips; classes={split["labels"]}', flush=True)
+          f'clips; mode={split["dataset_mode"]}; classes={split["labels"]}', flush=True)
+    for name in ('train', 'validation'):
+        positive = sum(args.target_class in r['labels'] for r in split[name])
+        print(f'  {name}: positive={positive}, negative={len(split[name])-positive}; '
+              f'missing={len(split.get("missing_"+name, []))}', flush=True)
     print(f'Dataset and source groups: {args.output_dir / "data/split_manifest.json"}', flush=True)
     if args.prepare_only:
         return
