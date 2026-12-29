@@ -146,6 +146,8 @@ def main():
                         help='Optional training-frequency weights for positive/negative BCE terms')
     parser.add_argument('--clip-loss', choices=['bce', 'softmax-kl'], default='bce',
                         help='Clip objective: independent sigmoid BCE, or normalized positive labels with softmax KL')
+    parser.add_argument('--ignore-empty-labels', action='store_true',
+                        help='Exclude recordings without target events from clip training and validation')
     parser.add_argument('--learning-rate', type=float, default=1e-4)
     parser.add_argument('--dimension', type=int, default=128)
     parser.add_argument('--encoder', choices=['transformer', 'bigru'], default='transformer',
@@ -197,8 +199,8 @@ def main():
             parser.error('Online synthetic data is for supervised SED training')
         if args.select_by_sed_validation or args.weak_sed_agreement_weight:
             parser.error('--select-by-sed-validation and --weak-sed-agreement-weight require supervised SED training')
-        if args.clip_loss != 'bce':
-            parser.error('--clip-loss softmax-kl requires clip classification')
+        if args.clip_loss != 'bce' or args.ignore_empty_labels:
+            parser.error('--clip-loss softmax-kl and --ignore-empty-labels require clip classification')
         from clip_classifier.pretraining import run_masked_pretraining
         run_masked_pretraining(args, parser)
         return
@@ -341,6 +343,8 @@ def main():
     weak_agreement_weight = args.weak_sed_agreement_weight
     if args.clip_loss == 'softmax-kl' and (args.sed_only or args.class_weighting != 'none'):
         parser.error('--clip-loss softmax-kl requires clip training and --class-weighting none')
+    if args.ignore_empty_labels and args.sed_only:
+        parser.error('--ignore-empty-labels applies to clip training, not --sed-only')
     clip_loss_name = 'kl' if args.clip_loss == 'softmax-kl' else 'bce'
     clip_loss_label = 'KL' if args.clip_loss == 'softmax-kl' else 'BCE'
     if not math.isfinite(weak_agreement_weight) or weak_agreement_weight < 0:
@@ -467,6 +471,17 @@ def main():
         print(f'Online synthetic SED: {len(online.recipes)} training recipes; '
               f'{online_count} generated clips per epoch; '
               f'CPU workers={args.online_synthetic_workers}, prefetch=2 batches', flush=True)
+    empty_label_exclusions = (manifest.get('empty_label_exclusions', {'train': [], 'validation': []})
+                              if args.resume else {'train': [], 'validation': []})
+    masked_validation = manifest.get('masked_validation', validation) if args.resume else validation
+    if args.ignore_empty_labels:
+        if not args.resume:
+            empty_label_exclusions = {name: [r for r in records if not any(r['target'])]
+                                      for name, records in (('train', train), ('validation', validation))}
+            train = [r for r in train if any(r['target'])]
+            validation = [r for r in validation if any(r['target'])]
+        print(f'Empty-label clip recordings excluded: train={len(empty_label_exclusions["train"])}, '
+              f'validation={len(empty_label_exclusions["validation"])}', flush=True)
     if weak_agreement_weight and not any(r.get('source', 'weak') == 'weak' for r in train):
         parser.error('--weak-sed-agreement-weight requires available weak training clips')
     if weak_agreement_weight and not (sed_train or online_count):
@@ -520,8 +535,10 @@ def main():
         (args.output_dir / 'config.json').write_text(json.dumps(config, indent=2))
         (args.output_dir / 'split_manifest.json').write_text(json.dumps(
             dict(train=train, sed_train=sed_train, sed_validation=sed_validation,
-                 unlabeled_train=unlabeled_train, unlabeled_report=unlabeled_report, validation=validation, missing_training_source=missing,
+                 unlabeled_train=unlabeled_train, unlabeled_report=unlabeled_report, validation=validation,
+                 masked_validation=masked_validation, missing_training_source=missing,
                  missing_validation_source=missing_validation,
+                 empty_label_exclusions=empty_label_exclusions,
                  additional_source_reports=additional_reports), indent=2))
     print(f'Training sources: {config["training_source_counts"]}', flush=True)
     if args.include_unlabeled:
@@ -1050,12 +1067,12 @@ def main():
                       f'{values["f1"]:6.3f}', flush=True)
         if args.include_unlabeled:
             masked_validation_loss = 0.
-            for inputs, original, masked in masked_batches(validation, cache, mean, std, args.validation_batch_size,
+            for inputs, original, masked in masked_batches(masked_validation, cache, mean, std, args.validation_batch_size,
                     args.seed + 1000000000, args.mask_fraction, args.mask_span_frames):
                 predicted = masked_view(inputs, training=False)
                 mse = masked_feature_mse(original, predicted, masked, inputs['valid_frames'])
                 masked_validation_loss += float(mse) * len(original)
-            metrics['validation_masked_feature_mse'] = masked_validation_loss / len(validation)
+            metrics['validation_masked_feature_mse'] = masked_validation_loss / len(masked_validation)
             metrics['validation_objective'] += args.masked_feature_weight * metrics['validation_masked_feature_mse']
             print(f'  Masked feature MSE: train={metrics["train_masked_feature_mse"]:.6f}, '
                   f'validation={metrics["validation_masked_feature_mse"]:.6f}\n'

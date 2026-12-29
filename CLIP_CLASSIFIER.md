@@ -1050,3 +1050,18 @@ sigmoid. Exact training resume restores the saved loss and optimizer; the loss
 cannot be changed through `--resume`. The checkpoint's legacy generic
 `best_validation_bce` state field holds the selected scalar loss for backward
 compatibility; KL best metrics also provide `best_validation_kl`.
+
+### Ignore recordings without labelled events
+
+Add `--ignore-empty-labels` to exclude empty-label recordings from the clip
+training and validation pools. This allows softmax KL to use only recordings
+whose positive labels can be normalized. The default retains those recordings
+(and therefore still rejects them in softmax KL mode).
+
+The exclusion occurs before clip normalization statistics, class-frequency
+weights and batch sampling are constructed. Counts are printed and the excluded
+records are saved under `empty_label_exclusions` in `split_manifest.json`.
+Clip validation losses, predictions and metrics use the retained recordings;
+they no longer measure performance on event-free recordings. Frame-level SED
+pools and masked-feature pools are retained for those tasks. Resume reuses the
+saved filtered split and exclusion report without rereading the metadata.

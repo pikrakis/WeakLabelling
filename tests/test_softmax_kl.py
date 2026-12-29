@@ -112,6 +112,24 @@ class SoftmaxKLTests(unittest.TestCase):
             empty[empty.index(str(run))] = str(root/'empty')
             result = call(empty, success=False)
             self.assertIn('cannot normalize empty labels', result.stderr)
+            (root/'train.tsv').write_text('filename\tevent_labels\n0.wav\t\n1.wav\tDog\n')
+            ignored = command.copy()
+            ignored[ignored.index(str(run))] = str(root/'ignored')
+            result = call(ignored+['--ignore-empty-labels'])
+            self.assertIn('Empty-label clip recordings excluded: train=1, validation=1', result.stdout)
+            manifest = json.loads((root/'ignored/split_manifest.json').read_text())
+            self.assertEqual([r['filename'] for r in manifest['train']], ['1.wav'])
+            self.assertEqual([r['filename'] for r in manifest['validation']], ['3.wav'])
+            self.assertEqual(manifest['empty_label_exclusions']['train'][0]['filename'], '0.wav')
+            self.assertEqual(manifest['empty_label_exclusions']['validation'][0]['filename'], '2.wav')
+            with np.load(root/'ignored/validation_predictions.npz') as predictions:
+                self.assertEqual(predictions['filenames'].tolist(), ['3.wav'])
+            # Resume must retain the saved filtered split, not rescan changed TSVs.
+            (root/'train.tsv').write_text('filename\tevent_labels\n0.wav\t\n1.wav\t\n')
+            (root/'val.tsv').write_text('filename\tevent_labels\n2.wav\t\n3.wav\t\n')
+            result = call(['train_clip_classifier.py', '--resume', str(root/'ignored'), '--epochs', '2'])
+            self.assertIn('Empty-label clip recordings excluded: train=1, validation=1', result.stdout)
+            self.assertIn('Epoch 2/2', result.stdout)
 
 
 if __name__ == '__main__':
