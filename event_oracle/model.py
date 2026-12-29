@@ -7,6 +7,7 @@ import numpy as np
 import tensorflow as tf
 
 from clip_classifier.data import FEATURE_CONFIG, pad_features, waveform_features
+from clip_classifier.losses import clip_probabilities
 import clip_classifier.model  # Register the saved classifier's custom layers.
 
 
@@ -24,6 +25,7 @@ class EventOracle:
         if config['features'] != FEATURE_CONFIG:
             raise ValueError('Oracle feature configuration differs from this implementation')
         self.labels = definition['labels']
+        self.clip_loss = config.get('clip_loss', 'bce')
         self.class_indices = [config['labels'].index(label) for label in self.labels]
         with np.load(model_dir / 'normalization.npz', allow_pickle=False) as statistics:
             self.mean = statistics['mean'].copy()
@@ -37,7 +39,7 @@ class EventOracle:
     @tf.function(reduce_retracing=True)
     def _infer(self, features, valid):
         logits = self.model(dict(features=features, valid_frames=valid), training=False)
-        return tf.gather(tf.sigmoid(logits), self.class_indices, axis=-1)
+        return tf.gather(clip_probabilities(logits, self.clip_loss), self.class_indices, axis=-1)
 
     def predict_features(self, sequences):
         """Return batch x classes scores for raw, unnormalized log-mel sequences."""

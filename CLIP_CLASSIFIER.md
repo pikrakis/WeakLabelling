@@ -1016,3 +1016,37 @@ All three strong-label pair losses work with this decoder. Their attention
 weights continue to come from the encoder's original pair logits. Strong-label
 validation frame BCE continues to select the best checkpoint in SED-only mode.
 The `--sed-hidden-units` setting applies to the GRU autoregressive head.
+
+## Optional normalized-label softmax KL objective
+
+`--clip-loss softmax-kl --class-weighting none` replaces the clip sigmoid/BCE
+objective with the following distributional objective. For multi-hot labels y,
+let m be the number of present classes, q_c = y_c/m and p = softmax(logits). Thus,
+three present classes receive target mass 1/3 each, and absent classes receive
+zero. The loss is D_KL(q || p) = sum_c q_c log(q_c/p_c), averaged over recordings.
+Zero-target terms contribute zero. This is the actual KL divergence, including
+the target-entropy term, rather than only soft-target cross entropy. The
+implementation uses log-softmax for numerical stability while the saved model
+continues to expose logits.
+
+The default remains `--clip-loss bce`, using independent sigmoid outputs.
+Softmax KL does not support positive/negative BCE class weighting. Recordings
+with no present labels are rejected with their split and an example filename;
+an all-zero vector cannot be normalized into the requested distribution. An
+unlabelled clip can still be used by the existing masked-feature task, which does
+not use this clip objective. Frame-level SED losses remain sigmoid/BCE. The
+optional weak-to-SED ranking term uses the selected clip activation.
+
+For clip-based selection, KL runs select the smallest validation KL. Logs and
+history contain `train_kl`, `validation_kl`, per-class KL contributions and the
+weighted regularization terms. Individual per-class KL contributions can be
+negative; their sum is the divergence. Threshold-based P/R/F1 are still reported
+using the configured threshold, now applied to softmax mass. These masses sum
+to one and are not independent event-presence probabilities.
+
+Prediction and the `EventOracle` loader read the saved `clip_loss` setting and
+apply the corresponding softmax or sigmoid. Old runs without the setting use
+sigmoid. Exact training resume restores the saved loss and optimizer; the loss
+cannot be changed through `--resume`. The checkpoint's legacy generic
+`best_validation_bce` state field holds the selected scalar loss for backward
+compatibility; KL best metrics also provide `best_validation_kl`.

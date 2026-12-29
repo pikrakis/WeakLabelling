@@ -17,6 +17,7 @@ from clip_classifier.model import build_inspection_model, build_models
 from clip_classifier.checkpoint import load_checkpoint, save_checkpoint
 from clip_classifier.cache import DEFAULT_FEATURE_CACHE, legacy_cache_directories, reuse_legacy_features
 from clip_classifier.losses import (FrequencyWeightedBCE, binary_frequency_weights, frequency_weight_statistics,
+                                    SoftmaxKLDivergence, clip_loss_terms, clip_probabilities,
                                     frame_attention_agreement,
                                     frame_attention_mixed_pair, frame_bce, masked_feature_mse,
                                     weak_sed_ranking_agreement)
@@ -143,6 +144,8 @@ def main():
                         help='Exhaust each pool (default), or one update per enabled task per clip batch')
     parser.add_argument('--class-weighting', choices=['none', 'balanced'], default='none',
                         help='Optional training-frequency weights for positive/negative BCE terms')
+    parser.add_argument('--clip-loss', choices=['bce', 'softmax-kl'], default='bce',
+                        help='Clip objective: independent sigmoid BCE, or normalized positive labels with softmax KL')
     parser.add_argument('--learning-rate', type=float, default=1e-4)
     parser.add_argument('--dimension', type=int, default=128)
     parser.add_argument('--encoder', choices=['transformer', 'bigru'], default='transformer',
@@ -194,6 +197,8 @@ def main():
             parser.error('Online synthetic data is for supervised SED training')
         if args.select_by_sed_validation or args.weak_sed_agreement_weight:
             parser.error('--select-by-sed-validation and --weak-sed-agreement-weight require supervised SED training')
+        if args.clip_loss != 'bce':
+            parser.error('--clip-loss softmax-kl requires clip classification')
         from clip_classifier.pretraining import run_masked_pretraining
         run_masked_pretraining(args, parser)
         return
@@ -334,12 +339,16 @@ def main():
     if args.select_by_sed_validation and not sed_enabled:
         parser.error('--select-by-sed-validation requires frame-level SED training')
     weak_agreement_weight = args.weak_sed_agreement_weight
+    if args.clip_loss == 'softmax-kl' and (args.sed_only or args.class_weighting != 'none'):
+        parser.error('--clip-loss softmax-kl requires clip training and --class-weighting none')
+    clip_loss_name = 'kl' if args.clip_loss == 'softmax-kl' else 'bce'
+    clip_loss_label = 'KL' if args.clip_loss == 'softmax-kl' else 'BCE'
     if not math.isfinite(weak_agreement_weight) or weak_agreement_weight < 0:
         parser.error('--weak-sed-agreement-weight must be finite and nonnegative')
     if weak_agreement_weight and (args.sed_only or not sed_enabled):
         parser.error('--weak-sed-agreement-weight requires joint weak and frame-level SED training')
     select_sed = args.sed_only or args.select_by_sed_validation or bool(weak_agreement_weight)
-    selection_loss = 'validation_sed_bce' if select_sed else 'validation_bce'
+    selection_loss = 'validation_sed_bce' if select_sed else 'validation_'+clip_loss_name
     selection_f1 = 'sed_frame_macro_f1' if select_sed else 'macro_f1'
     if args.sed_head == 'transformer':
         if (min(args.sed_decoder_dimension, args.sed_decoder_layers, args.sed_decoder_heads,
@@ -473,11 +482,17 @@ def main():
         parser.error(str(error))
     weight_statistics = (saved_config.get('class_weight_statistics') if args.resume else
                          frequency_weight_statistics(train, balanced=args.class_weighting == 'balanced') if train else None)
+    if args.clip_loss == 'softmax-kl':
+        for split_name, records in (('training', train), ('validation', validation)):
+            empty = [r['filename'] for r in records if not any(r['target'])]
+            if empty:
+                parser.error(f'Softmax KL cannot normalize empty labels: {len(empty)} {split_name} recordings; first: {empty[0]}')
     args.output_dir.mkdir(parents=True, exist_ok=True)
     config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
-    config.update(labels=LABELS, features=FEATURE_CONFIG, checkpoint_selection=('lowest_validation_sed_bce' if select_sed else 'lowest_validation_bce'),
+    config.update(labels=LABELS, features=FEATURE_CONFIG, checkpoint_selection='lowest_'+selection_loss,
                   loss_reduction='sum_over_classes_mean_over_batch',
                   tensorflow_version=tf.__version__, normalization='per-mel-bin training frames only')
+    config['clip_output_activation'] = 'softmax' if args.clip_loss == 'softmax-kl' else 'sigmoid'
     config['training_source_counts'] = dict(Counter(record.get('source', 'weak') for record in train))
     config['sed_training_source_counts'] = dict(Counter(r['source'] for r in sed_train))
     if online:
@@ -652,7 +667,8 @@ def main():
             from clip_classifier.pretraining import encoder_view
             encoder_view(model).set_weights(pretrained.get_weights())
         optimizer = tf.keras.optimizers.Adam(learning_rate=args.learning_rate, clipnorm=1.0)
-        objective_loss = (FrequencyWeightedBCE(weight_statistics['positive_weights'], weight_statistics['negative_weights'])
+        objective_loss = (SoftmaxKLDivergence() if args.clip_loss == 'softmax-kl' else
+                          FrequencyWeightedBCE(weight_statistics['positive_weights'], weight_statistics['negative_weights'])
                           if args.class_weighting == 'balanced' else batch_mean_bce)
         model.compile(optimizer=optimizer, loss=objective_loss)
         optimizer.build(model.trainable_variables)
@@ -685,6 +701,8 @@ def main():
     objective_loss = model.loss
     if isinstance(objective_loss, FrequencyWeightedBCE) != (args.class_weighting == 'balanced'):
         parser.error('Saved model BCE weighting does not match the run configuration')
+    if isinstance(objective_loss, SoftmaxKLDivergence) != (args.clip_loss == 'softmax-kl'):
+        parser.error('Saved model clip loss does not match the run configuration')
     head = model.get_layer('class_attention')
     if head.query_aggregation == 'dictionary':
         print(f'Dictionary selection: {head.dictionary_selection}', flush=True)
@@ -707,9 +725,9 @@ def main():
             outputs = agreement_view(inputs, training=True)
             logits, weights = outputs[:2]
             agreement = (weak_sed_ranking_agreement(targets, logits, outputs[2],
-                                                     inputs['valid_frames'], weak)
+                                                     inputs['valid_frames'], weak, clip_loss=args.clip_loss)
                          if weak_agreement_weight else tf.constant(0., tf.float32))
-            raw_terms = tf.nn.sigmoid_cross_entropy_with_logits(labels=tf.cast(targets, logits.dtype), logits=logits)
+            raw_terms = clip_loss_terms(targets, logits, args.clip_loss)
             weighted_terms = objective_loss.elementwise(targets, logits) if isinstance(objective_loss, FrequencyWeightedBCE) else raw_terms
             bce = tf.reduce_mean(tf.reduce_sum(raw_terms, axis=-1))
             weighted_bce = tf.reduce_mean(tf.reduce_sum(weighted_terms, axis=-1))
@@ -895,14 +913,14 @@ def main():
                                                         masked=masked_training_samples))
         if not args.sed_only:
             training_metrics.update(
-                train_bce=training_loss / training_samples,
                 training_samples_drawn=training_samples,
-                train_weighted_bce=training_weighted_loss / training_samples,
                 train_weighted_orthogonality=training_penalty / training_samples,
                 train_weighted_attention_smoothness=training_smoothness / training_samples,
                 train_weighted_cross_class_orthogonality=training_cross_class / training_samples)
+            training_metrics['train_'+clip_loss_name] = training_loss / training_samples
+            training_metrics['train_weighted_'+clip_loss_name] = training_weighted_loss / training_samples
             training_metrics['train_objective'] = sum(training_metrics[key] for key in (
-                'train_weighted_bce', 'train_weighted_orthogonality',
+                'train_weighted_'+clip_loss_name, 'train_weighted_orthogonality',
                 'train_weighted_attention_smoothness', 'train_weighted_cross_class_orthogonality'))
             if weak_agreement_weight:
                 agreement = training_weak_agreement / training_samples
@@ -960,14 +978,14 @@ def main():
             orthogonality, smoothness = head.weighted_penalties(weights, inputs['valid_frames'])
             validation_orthogonality += float(orthogonality) * len(targets)
             validation_smoothness += float(smoothness) * len(targets)
-            raw_terms = tf.nn.sigmoid_cross_entropy_with_logits(labels=tf.cast(targets, logits.dtype), logits=logits)
+            raw_terms = clip_loss_terms(targets, logits, args.clip_loss)
             weighted_terms = objective_loss.elementwise(targets, logits) if isinstance(objective_loss, FrequencyWeightedBCE) else raw_terms
             validation_loss += float(tf.reduce_sum(raw_terms))
             validation_weighted_loss += float(tf.reduce_sum(weighted_terms))
             validation_class_loss += tf.reduce_sum(raw_terms, axis=0).numpy()
             validation_weighted_class_loss += tf.reduce_sum(weighted_terms, axis=0).numpy()
             truth.append(targets)
-            predictions.append(tf.sigmoid(logits).numpy())
+            predictions.append(clip_probabilities(logits, args.clip_loss).numpy())
         sed_validation_loss = 0.
         sed_validation_class = np.zeros(len(LABELS))
         sed_tp = np.zeros(len(LABELS), dtype=np.int64)
@@ -995,17 +1013,18 @@ def main():
         if not args.sed_only:
             targets, probabilities = np.concatenate(truth), np.concatenate(predictions)
             metrics = clip_metrics(targets, probabilities, threshold=args.threshold)
-            metrics.update(epoch=epoch + 1, train_bce=training_loss / training_samples,
-                           validation_bce=validation_loss / len(validation), training_samples_drawn=training_samples)
+            metrics.update(epoch=epoch + 1, training_samples_drawn=training_samples)
+            metrics['train_'+clip_loss_name] = training_loss / training_samples
+            metrics['validation_'+clip_loss_name] = validation_loss / len(validation)
         if args.sed_only:
             metrics = dict(epoch=epoch + 1, train_objective=0., validation_objective=0.)
         metrics.update(training_metrics, validation_performed=True, validation_objective=0.)
         if not args.sed_only:
-            metrics['validation_weighted_bce'] = validation_weighted_loss / len(validation)
+            metrics['validation_weighted_'+clip_loss_name] = validation_weighted_loss / len(validation)
             metrics['validation_weighted_orthogonality'] = validation_orthogonality / len(validation)
             metrics['validation_weighted_attention_smoothness'] = validation_smoothness / len(validation)
             metrics['validation_weighted_cross_class_orthogonality'] = float(head.weighted_cross_class_penalty())
-            metrics['validation_objective'] = (metrics['validation_weighted_bce'] + metrics['validation_weighted_orthogonality']
+            metrics['validation_objective'] = (metrics['validation_weighted_'+clip_loss_name] + metrics['validation_weighted_orthogonality']
                                                + metrics['validation_weighted_attention_smoothness']
                                                + metrics['validation_weighted_cross_class_orthogonality'])
         if sed_enabled:
@@ -1043,11 +1062,12 @@ def main():
                   f'    Weighted training contribution={args.masked_feature_weight * metrics["train_masked_feature_mse"]:.6f}', flush=True)
         if not args.sed_only:
             for i, label in enumerate(LABELS):
-                metrics['classes'][label].update(train_bce=float(training_class_loss[i] / training_samples),
-                                                train_weighted_bce=float(training_weighted_class_loss[i] / training_samples),
-                                                validation_weighted_bce=float(validation_weighted_class_loss[i] / len(validation)),
-                                                training_positive_draws=int(training_positive_draws[i]),
-                                                validation_bce=float(validation_class_loss[i] / len(validation)))
+                metrics['classes'][label].update({
+                    'train_'+clip_loss_name: float(training_class_loss[i] / training_samples),
+                    'train_weighted_'+clip_loss_name: float(training_weighted_class_loss[i] / training_samples),
+                    'validation_weighted_'+clip_loss_name: float(validation_weighted_class_loss[i] / len(validation)),
+                    'training_positive_draws': int(training_positive_draws[i]),
+                    'validation_'+clip_loss_name: float(validation_class_loss[i] / len(validation))})
         validation_seconds = time.perf_counter() - validation_started
         metrics.update(training_seconds=training_seconds, validation_seconds=validation_seconds)
         print(f'Epoch {epoch + 1}/{args.epochs} timing: '
@@ -1065,11 +1085,13 @@ def main():
         metrics.update(best_epoch=best_record['epoch'],
                        best_validation_bce=best_record[selection_loss],
                        best_macro_f1=best_record[selection_f1], is_new_best=new_best)
+        if args.clip_loss == 'softmax-kl' and not select_sed:
+            metrics['best_validation_kl'] = best_record[selection_loss]
         with (args.output_dir / 'history.jsonl').open('a') as output:
             output.write(json.dumps(metrics) + '\n')
         if not args.sed_only:
-            print(f'Epoch {epoch+1}/{args.epochs}: train BCE={metrics["train_bce"]:.4f}, '
-                  f'validation BCE={metrics["validation_bce"]:.4f}, '
+            print(f'Epoch {epoch+1}/{args.epochs}: train {clip_loss_label}={metrics["train_"+clip_loss_name]:.4f}, '
+                  f'validation {clip_loss_label}={metrics["validation_"+clip_loss_name]:.4f}, '
                   f'macro F1={metrics["macro_f1"]:.4f} (threshold={args.threshold:g})', flush=True)
             if args.class_weighting == 'balanced':
                 print(f'  Frequency-weighted BCE: train={metrics["train_weighted_bce"]:.4f}, '
@@ -1085,12 +1107,12 @@ def main():
             print(f'  Training positive draws: {dict(zip(LABELS, training_positive_draws.tolist()))}', flush=True)
             print('  Per-class metrics (P/R/F1 and counts refer to validation):', flush=True)
             weighted_header = f' {"WTrain":>9} {"WVal":>9}' if args.class_weighting == 'balanced' else ''
-            print(f'  {"Class":27} {"Train BCE":>9} {"Val BCE":>9}' + weighted_header + f' {"P":>7} {"R":>7} '
+            print(f'  {"Class":27} {"Train "+clip_loss_label:>9} {"Val "+clip_loss_label:>9}' + weighted_header + f' {"P":>7} {"R":>7} '
                   f'{"F1":>7} {"Actual+":>8} {"Pred+":>7} {"TP":>5} {"FP":>5} {"FN":>5}', flush=True)
             for label, values in metrics['classes'].items():
                 weighted_values = (f' {values["train_weighted_bce"]:9.4f} {values["validation_weighted_bce"]:9.4f}'
                                    if args.class_weighting == 'balanced' else '')
-                print(f'  {label:27} {values["train_bce"]:9.4f} {values["validation_bce"]:9.4f}' + weighted_values + ' '
+                print(f'  {label:27} {values["train_"+clip_loss_name]:9.4f} {values["validation_"+clip_loss_name]:9.4f}' + weighted_values + ' '
                       f'{values["precision"]:7.3f} {values["recall"]:7.3f} {values["f1"]:7.3f} '
                       f'{values["positive_clips"]:8d} {values["predicted_positive_clips"]:7d} '
                       f'{values["tp"]:5d} {values["fp"]:5d} {values["fn"]:5d}', flush=True)
@@ -1106,7 +1128,7 @@ def main():
             bad_epochs += 1
         history.append(metrics)
         checkpoint_epoch(epoch + 1)
-        selection_label = 'frame BCE' if select_sed else 'clip BCE'
+        selection_label = 'frame BCE' if select_sed else 'clip '+clip_loss_label
         print(f'  Best so far: epoch {metrics["best_epoch"]} | '
               f'validation {selection_label}={metrics["best_validation_bce"]:.4f} | '
               f'macro F1={metrics["best_macro_f1"]:.4f}'

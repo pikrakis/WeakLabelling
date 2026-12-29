@@ -222,3 +222,13 @@ Earlier versions of the separate oracle trainer saved only `best.keras`, without
 Adam state or a latest-epoch checkpoint. Those runs cannot be resumed exactly:
 their missing state cannot be reconstructed. The script reports this explicitly.
 `--initialize-from` remains a separate fresh-optimizer fine-tuning operation.
+
+## Multi-label oracle with normalized targets
+
+The multi-label oracle trained by `train_clip_classifier.py` also supports
+`--clip-loss softmax-kl --class-weighting none`. Present labels are normalized
+to equal masses and compared with softmax scores using D_KL(target || prediction).
+The oracle loader respects this saved setting. Sigmoid/BCE remains the default;
+softmax mass expresses relative allocation across classes rather than independent
+presence probabilities. This option belongs to the multi-label clip trainer,
+not the separate one-output binary trainer.

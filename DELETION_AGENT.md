@@ -3,7 +3,8 @@
 This implements a shared, class-conditioned sequential deletion policy. Each
 episode is a recording-class pair: the policy receives the target class and
 learns edits using that class's weak label and frozen oracle score. A multi-label
-oracle supplies independent class logits, converted to sigmoid probabilities.
+oracle supplies class logits. Its saved clip-loss setting determines whether
+scores use sigmoid (default) or softmax (the optional normalized-label KL mode).
 The same policy learns across all selected classes; it does not combine class
 rewards into a joint deletion trajectory. The oracle is required at inference.
 The implementation is separate from the clip/SED training scripts.

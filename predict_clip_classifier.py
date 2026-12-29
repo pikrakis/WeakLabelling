@@ -9,6 +9,7 @@ import tensorflow as tf
 
 from clip_classifier.data import LABELS, extract_features
 from clip_classifier.cache import DEFAULT_FEATURE_CACHE, legacy_cache_directories, reuse_legacy_features
+from clip_classifier.losses import clip_probabilities
 from clip_classifier.model import (BiGRUBlock, ClassAttentionPooling, PositionEncoding,
                                    SpeechPoolingHead, TransformerBlock, build_inspection_model)
 
@@ -46,7 +47,7 @@ def main():
     inputs = {'features': features[None], 'valid_frames': np.ones((1, len(features)), dtype=bool)}
     inspector = build_inspection_model(model)
     logits, attention = inspector(inputs, training=False)
-    probabilities = tf.sigmoid(logits).numpy()[0]
+    probabilities = clip_probabilities(logits, config.get('clip_loss', 'bce')).numpy()[0]
     print(json.dumps(prediction_result(probabilities, args.threshold), indent=2))
     if args.sed_output:
         if not any(layer.name == 'sed_logits' for layer in model.layers):

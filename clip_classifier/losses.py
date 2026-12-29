@@ -3,6 +3,41 @@ import numpy as np
 import tensorflow as tf
 
 
+def clip_probabilities(logits, loss_mode='bce'):
+    if loss_mode == 'softmax-kl':
+        return tf.nn.softmax(logits, axis=-1)
+    if loss_mode != 'bce':
+        raise ValueError(f'Unknown clip loss: {loss_mode}')
+    return tf.sigmoid(logits)
+
+
+def clip_loss_terms(targets, logits, loss_mode='bce'):
+    """Per-class contributions; KL is D(target distribution || softmax(logits))."""
+    targets = tf.cast(targets, logits.dtype)
+    if loss_mode == 'bce':
+        return tf.nn.sigmoid_cross_entropy_with_logits(labels=targets, logits=logits)
+    if loss_mode != 'softmax-kl':
+        raise ValueError(f'Unknown clip loss: {loss_mode}')
+    tf.debugging.assert_non_negative(targets, message='KL targets must be nonnegative')
+    mass = tf.reduce_sum(targets, axis=-1, keepdims=True)
+    tf.debugging.assert_positive(mass, message='Softmax KL requires at least one present class per recording')
+    q = targets/mass
+    return tf.math.xlogy(q, q)-q*tf.nn.log_softmax(logits, axis=-1)
+
+
+@tf.keras.utils.register_keras_serializable(package='ClipClassifier')
+class SoftmaxKLDivergence(tf.keras.losses.Loss):
+    """Normalize multi-hot targets, sum KL over classes and average recordings."""
+    def __init__(self, name='softmax_kl_divergence', reduction='sum_over_batch_size', **kwargs):
+        super().__init__(name=name, reduction=reduction, **kwargs)
+
+    def elementwise(self, targets, logits):
+        return clip_loss_terms(targets, logits, 'softmax-kl')
+
+    def call(self, targets, logits):
+        return tf.reduce_sum(self.elementwise(targets, logits), axis=-1)
+
+
 def frequency_weight_statistics(records, balanced=False):
     targets = np.asarray([record['target'] for record in records], dtype=np.float64)
     if targets.ndim != 2 or not len(targets) or not np.isin(targets, [0, 1]).all():
@@ -121,13 +156,13 @@ def masked_feature_mse(targets, predictions, masked, valid):
     return tf.reduce_mean(per_clip)
 
 
-def weak_sed_ranking_agreement(targets, clip_logits, frame_logits, valid, weak):
+def weak_sed_ranking_agreement(targets, clip_logits, frame_logits, valid, weak, clip_loss='bce'):
     """Use confident clip rankings to supervise present–absent SED pairs."""
     valid = tf.cast(valid[..., None], frame_logits.dtype)
     scores = tf.math.divide_no_nan(
         tf.reduce_sum(tf.sigmoid(frame_logits) * valid, axis=1),
         tf.reduce_sum(valid, axis=1))
-    clip_scores = tf.stop_gradient(tf.sigmoid(clip_logits))
+    clip_scores = tf.stop_gradient(clip_probabilities(clip_logits, clip_loss))
     present = tf.cast(targets, tf.bool)
     pairs = present[:, :, None] & ~present[:, None, :] & weak[:, None, None]
     pairs = tf.cast(pairs, scores.dtype)
