@@ -1,10 +1,9 @@
 """Prepare a source-disjoint isolated soundbank and train its event oracle."""
 import argparse
 from pathlib import Path
-import subprocess
-import sys
 
 from event_oracle.data import prepare_dataset
+from event_detector.hparams import labels as LABELS
 
 
 def main():
@@ -12,6 +11,8 @@ def main():
     parser.add_argument('--soundbank', type=Path, required=True,
                         help='Foreground root containing one subdirectory per event class')
     parser.add_argument('--output-dir', type=Path, required=True)
+    parser.add_argument('--target-class', choices=LABELS, required=True,
+                        help='Train one independent binary oracle: this class versus all others')
     parser.add_argument('--prepare-only', action='store_true')
     parser.add_argument('--validation-fraction', type=float, default=.2)
     parser.add_argument('--encoder', choices=['bigru', 'transformer'], default='bigru')
@@ -30,9 +31,14 @@ def main():
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--feature-cache-dir', type=Path)
     args = parser.parse_args()
+    if min(args.batch_size, args.validation_batch_size, args.epochs, args.patience) < 1:
+        parser.error('Batch sizes, epochs and patience must be positive')
+    if args.learning_rate <= 0 or not 0 <= args.threshold <= 1:
+        parser.error('Learning rate must be positive and threshold must lie in [0, 1]')
     args.output_dir = args.output_dir.resolve()
     try:
-        split = prepare_dataset(args.soundbank, args.output_dir, args.validation_fraction, args.seed)
+        split = prepare_dataset(args.soundbank, args.output_dir, args.validation_fraction,
+                                args.seed, target_class=args.target_class)
     except (ValueError, OSError) as error:
         parser.error(str(error))
     print(f'Oracle data: {len(split["train"])} training / {len(split["validation"])} validation '
@@ -40,21 +46,8 @@ def main():
     print(f'Dataset and source groups: {args.output_dir / "data/split_manifest.json"}', flush=True)
     if args.prepare_only:
         return
-    data = args.output_dir / 'data'
-    command = [
-        sys.executable, str(Path(__file__).with_name('train_clip_classifier.py')),
-        '--audio-dir', str(data / 'audio'), '--metadata', str(data / 'train.tsv'),
-        '--validation-audio-dir', str(data / 'audio'),
-        '--validation-metadata', str(data / 'validation.tsv'),
-        '--output-dir', str(args.output_dir / 'model'),
-        '--batch-sampling', 'shuffle']
-    for name in ('encoder', 'dimension', 'layers', 'heads', 'feedforward', 'dropout',
-                 'batch_size', 'validation_batch_size', 'class_weighting', 'learning_rate',
-                 'epochs', 'patience', 'threshold', 'seed'):
-        command.extend(['--' + name.replace('_', '-'), str(getattr(args, name))])
-    if args.feature_cache_dir:
-        command.extend(['--feature-cache-dir', str(args.feature_cache_dir.resolve())])
-    return subprocess.run(command).returncode
+    from event_oracle.training import train_binary
+    return train_binary(args, split)
 
 
 if __name__ == '__main__':

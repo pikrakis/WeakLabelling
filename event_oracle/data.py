@@ -66,11 +66,16 @@ def split_recordings(records, validation_fraction, seed):
                      'for every class. Adjust validation fraction or provide more source groups.')
 
 
-def prepare_dataset(soundbank, output_dir, validation_fraction=.2, seed=42):
+def prepare_dataset(soundbank, output_dir, validation_fraction=.2, seed=42, target_class=None):
     output_dir = Path(output_dir).resolve()
     if output_dir.exists() and any(output_dir.iterdir()):
         raise ValueError(f'Output directory must be empty or new: {output_dir}')
     records = scan_soundbank(soundbank)
+    if target_class is not None:
+        if target_class not in LABELS:
+            raise ValueError(f'Unknown target class: {target_class}')
+        records = [dict(r, labels=[target_class] if target_class in r['labels'] else [])
+                   for r in records]
     train, validation, labels = split_recordings(records, validation_fraction, seed)
     data = output_dir / 'data'
     audio_dir = data / 'audio'
@@ -83,10 +88,12 @@ def prepare_dataset(soundbank, output_dir, validation_fraction=.2, seed=42):
             writer.writerow(['filename', 'event_labels'])
             writer.writerows((r['filename'], ','.join(r['labels'])) for r in split)
     manifest = dict(soundbank=str(Path(soundbank).resolve()), labels=labels, seed=seed,
+                    target_class=target_class,
                     validation_fraction=validation_fraction, train=train, validation=validation,
                     source_grouping='Numeric Freesound ID, otherwise resolved source path')
     (data / 'split_manifest.json').write_text(json.dumps(manifest, indent=2))
     (output_dir / 'oracle.json').write_text(json.dumps(
-        dict(model_dir='model', labels=labels, input='unnormalized power-mel dB, time x 128'),
+        dict(model_dir='model', labels=labels, target_class=target_class,
+             input='unnormalized power-mel dB, time x 128'),
         indent=2))
     return manifest

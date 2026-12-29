@@ -34,7 +34,7 @@ class EventOracleTests(unittest.TestCase):
             env = dict(os.environ, TF_NUM_INTRAOP_THREADS='1', TF_NUM_INTEROP_THREADS='1')
             command = [
                 sys.executable, 'train_oracle.py', '--soundbank', str(bank),
-                '--output-dir', str(run), '--validation-fraction', '.4',
+                '--output-dir', str(run), '--target-class', 'Dog', '--validation-fraction', '.4',
                 '--encoder', 'bigru', '--dimension', '8', '--layers', '1',
                 '--dropout', '0', '--epochs', '1', '--batch-size', '4',
                 '--validation-batch-size', '4', '--feature-cache-dir', str(root/'cache')]
@@ -46,11 +46,15 @@ class EventOracleTests(unittest.TestCase):
                 {r['group'] for r in manifest['validation']}))
             records = manifest['train']+manifest['validation']
             self.assertEqual(len(records), 24)
-            self.assertTrue(any(r['labels'] == ['Dog', 'Speech'] for r in records))
+            self.assertTrue(all(r['labels'] in ([], ['Dog']) for r in records))
+            self.assertTrue(any(r['labels'] == ['Dog'] for r in records))
             self.assertTrue(any(not r['labels'] for r in records))
             self.assertTrue(all(path.is_symlink() for path in (run/'data/audio').iterdir()))
             oracle = EventOracle(run)
-            self.assertEqual(oracle.labels, ['Dog', 'Speech'])
+            self.assertEqual(oracle.labels, ['Dog'])
+            self.assertEqual(oracle.model.output_shape[-1], 1)
+            config = json.loads((run/'model/config.json').read_text())
+            self.assertEqual(config['objective'], 'binary_one_vs_all')
             self.assertFalse(oracle.model.trainable)
             paths = [bank/'Dog/1100_0_nOn.wav', bank/'Dog/1100_1_nOn.wav']
             sequences = []
@@ -58,7 +62,7 @@ class EventOracleTests(unittest.TestCase):
                 audio, _ = librosa.load(path, sr=16000, mono=True)
                 sequences.append(waveform_features(audio))
             together = oracle.predict_features(sequences)
-            self.assertEqual(together.shape, (2, 2))
+            self.assertEqual(together.shape, (2, 1))
             self.assertTrue(np.isfinite(together).all())
             self.assertTrue(((together >= 0) & (together <= 1)).all())
             np.testing.assert_allclose(oracle.predict_features(sequences[0])[0], together[0], atol=1e-5)
