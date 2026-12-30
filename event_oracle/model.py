@@ -22,6 +22,8 @@ class EventOracle:
             model_dir = directory
             definition = dict(labels=json.loads((model_dir / 'config.json').read_text())['labels'])
         config = json.loads((model_dir / 'config.json').read_text())
+        self.model_dir = model_dir
+        self.decision_threshold = float(config.get('threshold', .5))
         if config['features'] != FEATURE_CONFIG:
             raise ValueError('Oracle feature configuration differs from this implementation')
         self.labels = definition['labels']

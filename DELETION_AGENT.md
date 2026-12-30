@@ -1,5 +1,8 @@
 # Oracle-guided deletion agent
 
+This documents the previous block-deletion formulation. The new episodic
+single-frame formulation is documented in [FRAME_AGENT.md](FRAME_AGENT.md).
+
 This implements a shared, class-conditioned sequential deletion policy. Each
 episode is a recording-class pair: the policy receives the target class and
 learns edits using that class's weak label and frozen oracle score. A multi-label
