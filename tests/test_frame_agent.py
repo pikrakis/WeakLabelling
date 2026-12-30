@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import numpy as np
 
 from frame_agent.environment import FrameEpisode, EpisodeConfig, detected_classes
@@ -26,6 +27,29 @@ class VectorOracle:
 
 
 class EpisodeTests(unittest.TestCase):
+    def test_default_allows_more_than_32_removals(self):
+        config = EpisodeConfig()
+        self.assertEqual(config.max_removals, 0)
+        e = FrameEpisode(np.zeros((40, 128)), VectorOracle([[.7, .1, .2]]*40),
+                         config, labels=[1, 0, 0])
+        for _ in range(39):
+            self.assertTrue(e.can_remove)
+            e.remove(0)
+        self.assertEqual(e.steps, 39)
+        self.assertEqual(len(e.features), 1)
+        self.assertFalse(e.can_remove)
+        self.assertEqual(e.stop(), 1.)
+
+    def test_cli_default_has_no_cap(self):
+        from train_frame_agent import arguments
+        with tempfile.TemporaryDirectory() as work:
+            command = ['train_frame_agent.py']
+            for name in ('oracle-dir', 'audio-dir', 'metadata', 'validation-audio-dir',
+                         'validation-metadata', 'output-dir'):
+                command.extend(['--'+name, str(Path(work)/name)])
+            with patch.object(sys, 'argv', command):
+                self.assertEqual(arguments().max_removals, 0)
+
     def test_only_final_outcome_counts_and_one_frame_is_removed(self):
         features = np.arange(6*128, dtype=np.float32).reshape(6, 128)
         oracle = VectorOracle([[.8, .1, .1], [.1, .8, .1], [.1, .1, .8]])

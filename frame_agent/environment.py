@@ -6,7 +6,7 @@ import numpy as np
 
 @dataclass(frozen=True)
 class EpisodeConfig:
-    max_removals: int = 32  # Zero allows all removals down to the minimum remainder.
+    max_removals: int = 0  # No cap by default; preserve a nonempty remainder.
     min_remaining_frames: int = 1
     detection_threshold: float = .5
 

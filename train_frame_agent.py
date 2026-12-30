@@ -26,7 +26,7 @@ def arguments():
         p.add_argument('--'+name, type=Path)
     p.add_argument('--feature-cache-dir', type=Path, default=Path(__file__).resolve().parent/'feature_cache')
     p.add_argument('--hidden-units', type=int, default=64)
-    p.add_argument('--max-removals', type=int, default=32, help='Zero allows removals down to the minimum remainder')
+    p.add_argument('--max-removals', type=int, default=0, help='Optional explicit cap; default 0 lets the agent choose STOP until the minimum remainder')
     p.add_argument('--min-remaining-frames', type=int, default=1)
     p.add_argument('--detection-threshold', type=float, help='Scores strictly above this threshold are reported; defaults to oracle setting')
     p.add_argument('--stop-threshold', type=float, default=.5)

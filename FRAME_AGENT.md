@@ -55,8 +55,8 @@ the environment reward. Replaying a trajectory under one gradient tape retains
 gradients through the recurrent history. The oracle is frozen and discrete
 removals are learned by policy gradients, not gradients through the oracle.
 
-`--max-removals 32` is the default computational budget. Zero removes that extra
-cap, allowing removals until the minimum remainder is reached. The oracle needs
+There is no removal cap by default (`--max-removals 0`). The agent learns when
+to choose STOP. An explicit positive value optionally imposes a cap. The oracle needs
 a nonempty sequence; `--min-remaining-frames 1` is the default. Reaching either
 limit forces STOP with the same terminal reward. Forced STOP is not treated as a
 sampled policy action, but its reward is credited to preceding sampled actions.
@@ -74,7 +74,7 @@ CUDA_VISIBLE_DEVICES=0 .venv-clip/bin/python train_frame_agent.py \
   --validation-audio-dir ../data/desed_2022_full/audio/validation \
   --validation-metadata ../data/desed_2022_full/metadata/validation/validation.tsv \
   --hidden-units 64 \
-  --max-removals 32 \
+  --max-removals 0 \
   --min-remaining-frames 1 \
   --detection-threshold 0.1 \
   --stop-threshold 0.5 \
