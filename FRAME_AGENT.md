@@ -94,8 +94,8 @@ CUDA_VISIBLE_DEVICES=0 .venv-clip/bin/python train_frame_agent.py \
 
 The example explicitly sets the detection threshold to 0.1; the script otherwise
 inherits the threshold saved with the oracle (0.5 if absent). The STOP threshold
-is a separate threshold on the policy's STOP gate, used for deterministic
-validation and inference. Training samples actions.
+is a separate threshold on the policy's STOP gate, used only for deterministic
+inference. Training and validation both sample STOP and frame selection.
 
 Each epoch shuffles recordings and runs one episode per recording. A positive
 `--episodes-per-epoch` caps that epoch's shuffled recordings; zero uses all.
@@ -106,8 +106,12 @@ recordings: every reported class on them is a false positive.
 
 The saved normalization belongs to the oracle. Audio features are cached.
 The initial oracle vector is reused across epochs because the oracle is frozen.
-Validation uses deterministic STOP/frame choices and selects the model with the
-**highest mean terminal reward**. F1, losses and the untouched oracle's reward
+Validation samples STOP and frame selection from the same distributions used
+in training, without gradients or optimizer updates, and selects the model with
+the **highest mean terminal reward**. It uses a separate random stream derived
+from the run seed, reset on every evaluation. A fixed policy therefore produces
+repeatable validation trajectories, and validation never advances training's
+action/shuffle RNG. `--stop-threshold` is not used during validation. F1, losses and the untouched oracle's reward
 are diagnostic metrics, not checkpoint selection criteria.
 
 ## Console and full episode logs
@@ -167,7 +171,12 @@ and reward. Only epochs, patience, feature-cache location and console settings
 may be overridden. Epochs is the total target. Interrupted epochs are replayed,
 replacing their partial per-epoch logs; completed log files are retained. The
 saved early-stopping counter is retained, so an already stopped run needs a
-larger patience to continue. The frozen oracle checkpoint and normalization
+larger patience to continue. One exception is migration from the old deterministic
+validation rule: the saved best policy is re-evaluated with sampled actions,
+the old validation counter is reset once, and the change is recorded in
+`validation_reassessment.json`. Model/optimizer state and training RNG are
+retained. Historical episode logs keep their original meaning; new validation
+logs explicitly mark `action_selection: sampled`. The frozen oracle checkpoint and normalization
 are fingerprinted; changing them is rejected. This resume is independent of
 older RL implementations and cannot import their policies.
 

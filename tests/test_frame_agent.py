@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 import numpy as np
 
 from frame_agent.environment import FrameEpisode, EpisodeConfig, detected_classes
@@ -81,6 +82,36 @@ class EpisodeTests(unittest.TestCase):
 
 
 class PolicyTests(unittest.TestCase):
+    def test_validation_samples_stop_and_frames_reproducibly(self):
+        import tensorflow as tf
+        from frame_agent.policy import FramePolicy
+        from frame_agent.experiment import evaluate
+        model = FramePolicy(3, 8).initialize()
+        for variable in model.trainable_variables:
+            variable.assign(tf.zeros_like(variable))
+        model.stop_head.bias.assign([np.log(.4/.6)])
+        before = [v.numpy().copy() for v in model.variables]
+        records = [dict(filename=f'{i}.wav', path=f'/fake/{i}.wav', oracle_targets=[1, 0, 0]) for i in range(30)]
+
+        def oracle():
+            value = VectorOracle([[.8, .1, .1]]*300)
+            value.mean, value.std = np.zeros(128, dtype=np.float32), np.ones(128, dtype=np.float32)
+            return value
+
+        with patch('frame_agent.experiment.extract_features', return_value=np.zeros((8, 128), dtype=np.float32)):
+            metrics, rows = evaluate(records, oracle(), EpisodeConfig(), model, '.', {}, validation_seed=9)
+            repeated_metrics, repeated = evaluate(records, oracle(), EpisodeConfig(), model, '.', {}, validation_seed=9)
+        self.assertEqual(rows, repeated)
+        self.assertEqual(metrics, repeated_metrics)
+        self.assertEqual(metrics['action_selection'], 'sampled')
+        # A 0.4 STOP probability is sampled, not rejected by a 0.5 gate.
+        self.assertTrue(any(r['removals'] == 0 for r in rows))
+        self.assertTrue(any(r['removals'] > 0 and r['trace'][-1]['reason'] == 'policy' for r in rows))
+        # Uniform frame logits must sample nonzero indices, rather than always argmax=0.
+        self.assertTrue(any(t['current_frame_index'] > 0 for r in rows for t in r['trace'] if t['action'] == 'remove'))
+        for previous, variable in zip(before, model.variables):
+            np.testing.assert_array_equal(previous, variable.numpy())
+
     def test_history_memory_and_forced_terminal_credit(self):
         import tensorflow as tf
         from frame_agent.policy import FramePolicy, policy_inputs
@@ -153,14 +184,30 @@ class CommandTests(unittest.TestCase):
             first = run(base+['--output-dir', str(split), '--epochs', '1'])
             self.assertIn('Episode 1/3', first.stdout)
             first_log = (split/'episodes/train_epoch_0001.jsonl').read_bytes()
+            # Simulate an existing threshold-validation run. A bogus old best
+            # score must be replaced by re-evaluation under the sampled rule.
+            path = split/'last.keras'
+            with zipfile.ZipFile(path) as archive:
+                entries = {name: archive.read(name) for name in archive.namelist()}
+            legacy = json.loads(entries['training_state.json'])
+            legacy.pop('validation_action_selection')
+            legacy['best_validation_reward'] = 999.
+            legacy['bad_epochs'] = 9
+            entries['training_state.json'] = json.dumps(legacy).encode()
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name, value in entries.items():
+                    archive.writestr(name, value)
             resumed = run(['train_frame_agent.py', '--resume', str(split), '--epochs', '2'])
             self.assertIn('Resuming after epoch 1', resumed.stdout)
+            self.assertIn('Re-evaluating the saved best checkpoint', resumed.stdout)
+            self.assertTrue((split/'validation_reassessment.json').is_file())
             full_model, expected = load_checkpoint(full)
             resumed_model, actual = load_checkpoint(split)
             self.assertEqual(actual['completed_epochs'], 2)
             self.assertEqual(actual['best_validation_reward'], expected['best_validation_reward'])
             self.assertEqual(actual['bad_epochs'], expected['bad_epochs'])
             self.assertEqual(actual['numpy_rng_state'], expected['numpy_rng_state'])
+            self.assertEqual(actual['validation_action_selection'], 'sampled')
             self.assertEqual(int(full_model.optimizer.iterations.numpy()), int(resumed_model.optimizer.iterations.numpy()))
             for a, b in zip(full_model.variables, resumed_model.variables):
                 np.testing.assert_array_equal(a.numpy(), b.numpy())
@@ -169,6 +216,7 @@ class CommandTests(unittest.TestCase):
             self.assertEqual((split/'episodes/train_epoch_0001.jsonl').read_bytes(), first_log)
             logs = [json.loads(s) for s in (split/'episodes/validation_epoch_0002.jsonl').read_text().splitlines()]
             self.assertEqual(len(logs), 3)
+            self.assertTrue(all(r['action_selection'] == 'sampled' for r in logs))
             self.assertEqual({tuple(r['targets']) for r in logs}, {(0, 1), (1, 1), (0, 0)})
             for r in logs:
                 self.assertEqual(sum(t['reward'] for t in r['trace']), r['tp']-r['fp'])

@@ -29,7 +29,8 @@ def arguments():
     p.add_argument('--max-removals', type=int, default=0, help='Optional explicit cap; default 0 lets the agent choose STOP until the minimum remainder')
     p.add_argument('--min-remaining-frames', type=int, default=1)
     p.add_argument('--detection-threshold', type=float, help='Scores strictly above this threshold are reported; defaults to oracle setting')
-    p.add_argument('--stop-threshold', type=float, default=.5)
+    p.add_argument('--stop-threshold', type=float, default=.5,
+                   help='Inference-only STOP threshold; training and validation sample STOP')
     p.add_argument('--learning-rate', type=float, default=1e-4)
     p.add_argument('--value-weight', type=float, default=.5)
     p.add_argument('--entropy-weight', type=float, default=.01)
@@ -103,6 +104,7 @@ def main():
         start, best, stale, history = state['completed_epochs'], state['best_validation_reward'], state['bad_epochs'], state['history']
         best_epoch = state['best_epoch']
         rng.bit_generator.state = state['numpy_rng_state']
+        validation_changed = state.get('validation_action_selection') != 'sampled'
         print(f'Resuming after epoch {start}; optimizer updates={int(policy.optimizer.iterations.numpy())}; stale={stale}', flush=True)
     else:
         if any(c not in LABELS for c in oracle.labels):
@@ -125,27 +127,46 @@ def main():
         policy.compile(optimizer=tf.keras.optimizers.Adam(args.learning_rate))
         policy.optimizer.build(policy.trainable_variables)
         start, best, best_epoch, stale, history = 0, -float('inf'), None, 0, []
+        validation_changed = False
         config = {}
     config.update({k: str(v.resolve()) if isinstance(v, Path) else v for k, v in vars(args).items()})
     config.update(algorithm='single_frame_terminal_tp_fp', version=1, classes=oracle.labels,
                   episode=asdict(episode_config), features=FEATURE_CONFIG, oracle_fingerprint=fingerprint,
-                  checkpoint_selection='highest_mean_validation_terminal_reward')
+                  checkpoint_selection='highest_mean_validation_terminal_reward',
+                  validation_action_selection='sampled', validation_seed=args.seed)
     (args.output_dir/'config.json').write_text(json.dumps(config, indent=2))
 
     def checkpoint(completed):
         save_checkpoint(policy, args.output_dir, dict(completed_epochs=completed, best_validation_reward=best,
             best_epoch=best_epoch, bad_epochs=stale, history=history, numpy_rng_state=rng.bit_generator.state,
-            target_epochs=args.epochs, patience=args.patience))
+            target_epochs=args.epochs, patience=args.patience, validation_action_selection='sampled'))
 
     if not args.resume:
         checkpoint(0)
+    scores = {}
+    if validation_changed:
+        print('Validation now samples STOP and frame selection. Re-evaluating the saved best checkpoint; '
+              'resetting the old validation non-improvement counter.', flush=True)
+        previous_best = best
+        if (args.output_dir/'best.keras').is_file():
+            best_policy = tf.keras.models.load_model(args.output_dir/'best.keras', compile=False)
+            reassessed, _ = evaluate(validation, oracle, episode_config, best_policy,
+                                      args.feature_cache_dir, scores, args.seed)
+            best = reassessed['mean_reward']
+            (args.output_dir/'best_metrics.json').write_text(json.dumps(dict(epoch=best_epoch, **reassessed), indent=2))
+            (args.output_dir/'validation_reassessment.json').write_text(json.dumps(dict(
+                previous_validation_rule='threshold', previous_best_reward=previous_best,
+                best_epoch=best_epoch, metrics=reassessed), indent=2))
+            print(f'  Saved best reward: {previous_best:+.4f} -> {best:+.4f} under sampled validation', flush=True)
+            del best_policy
+        stale = 0
+        checkpoint(start)
     if start >= args.epochs or stale >= args.patience:
         print('Saved epoch target or early-stopping limit already reached; increase epochs or patience to continue.', flush=True)
         return
     print(f'Episodic frame agent: {len(train)} train / {len(validation)} validation recordings; '
           f'{len(oracle.labels)} classes; detection score > {args.detection_threshold:g}.', flush=True)
     print('Reward only at STOP: TP-FP. Full episode logs: '+str(args.output_dir/'episodes'), flush=True)
-    scores = {}
     for epoch in range(start+1, args.epochs+1):
         started = last_log = time.monotonic()
         indices = rng.permutation(len(train))
@@ -183,12 +204,12 @@ def main():
         print(f'  Train reward={training["mean_reward"]:+.4f}; actor={mean_losses["actor_loss"]:.4f}; '
               f'weighted critic={args.value_weight*mean_losses["critic_loss"]:.4f}; '
               f'entropy contribution={-args.entropy_weight*mean_losses["entropy"]:.4f}', flush=True)
-        print(f'Epoch {epoch}/{args.epochs} — validation ({len(validation)} episodes)', flush=True)
+        print(f'Epoch {epoch}/{args.epochs} — validation ({len(validation)} episodes; sampled actions)', flush=True)
         validation_started = time.monotonic()
         logger = EpisodeLog(args.output_dir, 'validation', epoch)
         try:
             metrics, _ = evaluate(validation, oracle, episode_config, policy, args.feature_cache_dir, scores,
-                                  args.stop_threshold, logger, args.log_every_episodes, args.trace_steps)
+                                  args.seed, logger, args.log_every_episodes, args.trace_steps)
         finally:
             logger.close()
         improved = metrics['mean_reward'] > best

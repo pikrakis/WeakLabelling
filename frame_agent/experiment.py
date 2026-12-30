@@ -46,23 +46,29 @@ def episode_result(episode):
     return result
 
 
-def evaluate(records, oracle, config, policy, cache, scores, stop_threshold,
+def evaluate(records, oracle, config, policy, cache, scores, validation_seed=42,
              logger=None, console_every=0, trace_steps=2):
     results, last_log = [], time.monotonic()
+    # A separate, reproducible stream samples the same action distributions as
+    # training without consuming training's action/shuffle RNG. Reuse its seed
+    # each evaluation so a fixed policy has repeatable validation trajectories.
+    rng = np.random.default_rng(np.random.SeedSequence([validation_seed, 0x56414C]))
     for record in records:
         episode = make_episode(record, oracle, config, cache, scores)
-        rollout(episode, policy, oracle.mean, oracle.std, stop_threshold=stop_threshold)
+        rollout(episode, policy, oracle.mean, oracle.std, rng=rng)
         result = episode_result(episode)
         result.update(filename=record['filename'], path=record['path'])
         results.append(result)
         if logger:
-            logger.write(result, len(results))
+            logger.write(result, len(results), action_selection='sampled')
         if console_every and (len(results) == 1 or len(results) % console_every == 0):
             short_episode(result, len(results), len(records), oracle.labels, trace_steps)
         if time.monotonic()-last_log >= 30:
             print(f'  Validation episode {len(results)}/{len(records)}', flush=True)
             last_log = time.monotonic()
-    return aggregate(results, oracle.labels), results
+    metrics = aggregate(results, oracle.labels)
+    metrics.update(action_selection='sampled', validation_seed=int(validation_seed))
+    return metrics, results
 
 
 def load_agent(directory, oracle_dir=None):
